@@ -378,6 +378,20 @@ def is_standing_session(lesson: dict) -> bool:
     return any(name == normalize_text(term) for term in STANDING_SESSION_EXACT_NAMES)
 
 
+# إعدادات اللوحة لكل مجموعة: {chat_id: {"evening"|"morning"|"half"}} للأنواع الموقوفة فقط. الفارغ/الغائب = الكل مفعّل.
+GROUP_REMINDERS_OFF: dict[int, set] = {}
+
+
+def group_allows(kind: str, dest: int) -> bool:
+    """هل تسمح مجموعة الوجهة (أو مجموعة الموضوع) بهذا النوع من التذكير؟ kind: evening | morning | half."""
+    return kind not in GROUP_REMINDERS_OFF.get(split_route(dest)[0], ())
+
+
+def reminder_chats(kind: str, chats: list) -> list:
+    """يستبعد من قائمة (اسم، وجهة) المجموعات التي عطّلت هذا النوع. لا تُستعمل للاعتذارات."""
+    return [(name, dest) for name, dest in chats if group_allows(kind, dest)]
+
+
 def reminder_enabled(lesson: dict) -> bool:
     """عمود «تذكير» من اللوحة: «لا» يوقف تذكيرات هذه الحصة (المسائي والصباحي وقبل الثلاثين دقيقة).
     غيابه (لوحة أو جدول قديم) أو أي قيمة أخرى = مفعّل. إعلان الاعتذار ليس تذكيرًا فيبقى يُرسل دائمًا."""
@@ -580,6 +594,20 @@ def apply_panel_groups() -> None:
         return
     if not isinstance(groups, dict):
         return
+    off = body.get("reminders_off")
+    parsed: dict[int, set] = {}
+    if isinstance(off, dict):
+        for cid, kinds in off.items():
+            try:
+                chat = int(cid)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(kinds, list):
+                ks = {k for k in kinds if k in ("evening", "morning", "half")}
+                if ks:
+                    parsed[chat] = ks
+    GROUP_REMINDERS_OFF.clear()            # غياب المفتاح (لوحة قديمة أو لا شيء موقوف) = الكل مفعّل
+    GROUP_REMINDERS_OFF.update(parsed)
     if isinstance(topics, dict):          # موضوع (Topic) داخل مجموعة: يُعامَل كوجهة باسمه، ويُرسَل إليه بمعرّف الموضوع
         for name, t in topics.items():
             cid, tid = (t.get("chat_id"), t.get("thread_id")) if isinstance(t, dict) else (None, None)
@@ -1206,6 +1234,9 @@ async def send_evening_reminders():
         if not session_chats:
             print(f"⚠️ {course_name}: لا توجد مجموعة صالحة للإرسال")
             continue
+        session_chats = reminder_chats("evening", session_chats)
+        if not session_chats:
+            continue                       # كل مجموعات الدورة عطّلت المسائي
 
         # ════════════════════════════════════════════════════
         #  نوع العرض = متعدد → تصميم صورة_غد
@@ -1574,7 +1605,7 @@ async def send_day_reminders():
                 f"🌿 {display_course_label(course_name)}\n{SEP}\n👑 {teacher}\n"
                 + (f"{RLM}📌 رابط الغرفة:\n{link}\n" if link else "")
             )
-            for group_name, chat_id in get_all_course_chat_ids(lesson):
+            for group_name, chat_id in reminder_chats("half", get_all_course_chat_ids(lesson)):
                 delivery_key = day_delivery_key(lesson, chat_id, h, m)
                 claimed = False
                 content_sent = False
@@ -1622,7 +1653,7 @@ async def send_day_reminders():
                     + (f"{RLM}📌 رابط الغرفة:\n{link}\n{SEP}\n" if link else "")
                     + "المدرسة النافعية لتحفيظ القرآن الكريم"
                 )
-                for group_name, chat_id in get_all_course_chat_ids(lesson):
+                for group_name, chat_id in reminder_chats("half", get_all_course_chat_ids(lesson)):
                     delivery_key = day_delivery_key(lesson, chat_id, h, m)
                     claimed = False
                     content_sent = False
@@ -1648,7 +1679,7 @@ async def send_day_reminders():
             # صورة الدورة + رابط الغرفة
             else:
                 caption = room_text
-                for group_name, chat_id in get_all_course_chat_ids(lesson):
+                for group_name, chat_id in reminder_chats("half", get_all_course_chat_ids(lesson)):
                     delivery_key = day_delivery_key(lesson, chat_id, h, m)
                     claimed = False
                     content_sent = False
@@ -1762,7 +1793,7 @@ async def send_morning_reminders():
         )
 
         fallback_text = f"{morning_caption}\n🌿 دورة {course_name}"
-        for group_name, chat_id in get_session_chat_ids(course_sessions):
+        for group_name, chat_id in reminder_chats("morning", get_session_chat_ids(course_sessions)):
             claimed = False
             content_sent = False
             try:
