@@ -378,6 +378,14 @@ def is_standing_session(lesson: dict) -> bool:
     return any(name == normalize_text(term) for term in STANDING_SESSION_EXACT_NAMES)
 
 
+def reminder_enabled(lesson: dict) -> bool:
+    """عمود «تذكير» من اللوحة: «لا» يوقف تذكيرات هذه الحصة (المسائي والصباحي وقبل الثلاثين دقيقة).
+    غيابه (لوحة أو جدول قديم) أو أي قيمة أخرى = مفعّل. إعلان الاعتذار ليس تذكيرًا فيبقى يُرسل دائمًا."""
+    if lesson.get("الحالة", "").strip() == "اعتذار":
+        return True
+    return normalize_text(lesson.get("تذكير", "")) != normalize_text("لا")
+
+
 def display_course_label(course_name: str) -> str:
     name = normalize_text(course_name)
     if name.startswith("ضبط"):
@@ -1140,6 +1148,8 @@ async def send_evening_reminders():
             continue
         if not FORCE_SEND and day_number(lesson.get("اليوم", "")) != tmrw:
             continue
+        if not reminder_enabled(lesson):
+            continue
         key = (
             normalize_text(lesson.get("الدورة", "")),
             tuple(sorted(cid for _, cid in get_all_course_chat_ids(lesson))),
@@ -1476,7 +1486,7 @@ async def send_day_reminders():
     now  = datetime.now(TZ)
 
     try:
-        lessons = merge_same_day_reminder_rows(get_lessons())
+        lessons = merge_same_day_reminder_rows([row for row in get_lessons() if reminder_enabled(row)])
     except Exception as e:
         await report_failure(bot, str(e))
         raise
@@ -1717,6 +1727,8 @@ async def send_morning_reminders():
         if not FORCE_SEND and day_number(lesson.get("اليوم", "")) != wday:
             continue
         if lesson.get("الحالة", "").strip() != "نشط":
+            continue
+        if not reminder_enabled(lesson):
             continue
 
         # التذكير الصباحي خاص بالدورات ذات حصة أسبوعية واحدة فقط.
