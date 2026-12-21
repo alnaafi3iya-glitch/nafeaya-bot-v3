@@ -1721,6 +1721,107 @@ async def send_day_reminders():
 
 
 # ══════════════════════════════════════════════
+#  استمارة الحضور — تُرسَل في مجموعة الحصة بعد بدئها بفارق تحدده اللوحة لكل دورة
+#  الرابط والفارق يأتيان من اللوحة في الحقلين «استمارة» و«استمارة_بعد»؛ الرابط الفارغ = لا استمارة.
+#  اللوحة تُفرغ الحقلين للحصة المعتذَر عنها وللحصة الموقوفة استمارتها.
+# ══════════════════════════════════════════════
+
+ATTENDANCE_FORMS = env_bool("ATTENDANCE_FORMS", True)
+FORM_GRACE_MIN = env_positive_int("FORM_GRACE_MIN", 15)   # تعويض تأخر الجدولة أو إعادة النشر؛ claim_delivery يمنع التكرار
+FORM_DEFAULT_MIN = 30
+FORM_MAX_MIN = 180
+
+
+def minutes_since_start_today(lesson: dict, now: datetime):
+    """الدقائق منذ بدء حصة اليوم (سالبة قبل بدئها)، أو None إن لم يكن يومها اليوم.
+    لا تعبر منتصف الليل: حصة يقع موعد استمارتها بعد 00:00 لا تُرسل لها."""
+    if day_number(lesson.get("اليوم", "")) != now.weekday():
+        return None
+    h, m = parse_lesson_time(lesson)
+    start = now.replace(hour=h, minute=m, second=0, microsecond=0)
+    return (now - start).total_seconds() / 60
+
+
+def form_minutes(lesson: dict) -> int:
+    try:
+        n = int(str(lesson.get("استمارة_بعد", "")).strip())
+    except ValueError:
+        n = FORM_DEFAULT_MIN
+    return max(0, min(FORM_MAX_MIN, n))
+
+
+def build_attendance_form(course_name: str, link: str) -> str:
+    return (
+        f"{BISMILLAH}\n\n"
+        f"{RLM}📝 استمارة الحضور\n"
+        f"🌿 {display_course_label(course_name)}\n"
+        f"{SEP}\n"
+        f"{RLM}تفضلي رابط الاستمارة 👇\n\n"
+        f"{link}\n"
+        f"{SEP}\n"
+        "المدرسة النافعية لتحفيظ القرآن الكريم"
+    )
+
+
+async def send_attendance_forms(now: datetime | None = None):
+    if not ATTENDANCE_FORMS:
+        return
+    bot = Bot(token=TOKEN)
+    now = now or datetime.now(TZ)
+    try:
+        lessons = get_lessons()
+    except Exception as e:
+        await report_failure(bot, str(e))
+        raise
+    slot = now.replace(minute=(now.minute // 5) * 5, second=0, microsecond=0)
+    if not FORCE_SEND and not claim_job_window("forms", slot.strftime("%Y-%m-%d %H:%M")):
+        return
+    sent = 0
+    failures = 0
+    for lesson in lessons:
+        if (TEST_MODE or DRY_RUN) and sent >= TEST_LIMIT:
+            break
+        if not course_selected(lesson):
+            continue
+        link = lesson.get("استمارة", "").strip()
+        if not link or lesson.get("الحالة", "").strip() != "نشط":
+            continue
+        try:
+            h, m = parse_lesson_time(lesson)
+            elapsed = minutes_since_start_today(lesson, now)
+        except ValueError as exc:
+            print(f"⚠️ صف متجاوز في {lesson.get('الدورة', '')}: {exc}")
+            continue
+        if not FORCE_SEND:
+            wait = form_minutes(lesson)
+            if elapsed is None or not (wait <= elapsed < wait + FORM_GRACE_MIN):
+                continue
+        course_name = lesson.get("الدورة", "").strip()
+        text = build_attendance_form(course_name, link)
+        for group_name, chat_id in get_all_course_chat_ids(lesson):
+            delivery_key = ("form", chat_id, day_number(lesson.get("اليوم", "")), h, m, normalize_text(course_name))
+            claimed = False
+            content_sent = False
+            try:
+                claimed = claim_delivery(now.strftime("%Y-%m-%d"), *delivery_key)
+                if not claimed:
+                    continue
+                await send_text(bot, chat_id, text)
+                content_sent = True
+                print(f"✅ استمارة الحضور → {group_name} | {course_name}")
+                sent += 1
+            except Exception as e:
+                if claimed and not content_sent and not isinstance(e, NetworkError):
+                    release_delivery(now.strftime("%Y-%m-%d"), *delivery_key)
+                failures += 1
+                print(f"❌ فشل استمارة الحضور → {group_name}: {e}")
+
+    if failures and not sent:
+        raise RuntimeError(f"فشلت جميع محاولات إرسال استمارة الحضور ({failures})")
+    print(f"{'✅ أُرسلت ' + str(sent) + ' استمارة' if sent else 'ℹ️ لا استمارات في النافذة الحالية'}")
+
+
+# ══════════════════════════════════════════════
 #  التذكير الصباحي (8 صباحاً مكة) — صورة الدورة فقط
 # ══════════════════════════════════════════════
 
@@ -1950,6 +2051,16 @@ async def run_scheduler():
         misfire_grace_time=60,
     )
 
+    # استمارة الحضور — فحص كل 5 دقائق (اللوحة تحدد الدورات والفارق)
+    scheduler.add_job(
+        send_attendance_forms,
+        CronTrigger(minute="*/5", timezone="Asia/Riyadh"),
+        id="forms",
+        name="استمارة الحضور",
+        max_instances=1,
+        misfire_grace_time=60,
+    )
+
     # تذكير المعلمات بتحديد موعد التعويض — كل ساعة (اللوحة تقرّر من يستحق)
     scheduler.add_job(
         ping_makeup_reminders,
@@ -2007,6 +2118,8 @@ if __name__ == "__main__":
         asyncio.run(send_day_reminders())
     elif mode == "morning":
         asyncio.run(send_morning_reminders())
+    elif mode == "forms":
+        asyncio.run(send_attendance_forms())
     else:
         print(f"❌ وضع غير معروف: {mode}")
         sys.exit(1)
