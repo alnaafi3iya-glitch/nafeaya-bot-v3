@@ -159,6 +159,7 @@ S_HALF_HR  = "CAACAgQAAyEGAATtPZnsAAIGgWqhN264q0tpahoLiIgLGMrdu_JCAAIXEgAC7AMJUf
 S_EXCUSE   = "CAACAgQAAyEFAATtPZnsAAMNaej_2916xNz5YrgcZuuHJAG1VhUAAnwLAAJWgfBS3ZMj2356YYM7BA"
 S_EXCUSE_SHEIKH  = S_EXCUSE     # اعتذار الشيخ؛ يبقى مثل الافتراضي حتى تخصّصه اللوحة
 S_EXCUSE_TEACHER = S_EXCUSE     # اعتذار المعلمة
+S_FORM = ""                     # ملصق استمارة الحضور: لا افتراضي له؛ يُرفع من اللوحة، وإن لم يُضبط لا يُرسل ملصق
 
 # ملصقات التذكير الصباحي (جديدة، لتفادي تكرار الملصقات مع تذكير الـ30 دقيقة)
 S_SALAM2     = "CAACAgQAAxkBAAMZap6k4oa1r2nKgAIqW4F0v03VGR0AAsMmAAK77tFQRIS-yS2_usU9BA"
@@ -512,12 +513,12 @@ def get_lessons_from_panel() -> list[dict]:
 STICKER_ROLES = {
     "NAFEAYA": "شعار المدرسة", "SALAM": "السلام", "HALF_HR": "الحلقة بعد نصف ساعة", "OPEN": "فتح الغرفة",
     "EXCUSE": "اعتذار", "REMINDER": "تذكير", "TOMORROW": "غداً", "TODAY": "اليوم",
-    "EXCUSE_SHEIKH": "اعتذار الشيخ", "EXCUSE_TEACHER": "اعتذار المعلمة",
+    "EXCUSE_SHEIKH": "اعتذار الشيخ", "EXCUSE_TEACHER": "اعتذار المعلمة", "FORM": "استمارة الحضور",
 }
 _DEFAULT_STICKERS = {k: globals()["S_" + k] for k in STICKER_ROLES}
 
 # ملصقات خاصة بدورة بعينها من اللوحة: {اسم الدورة المطبّع: {الدور: معرّف}}. الشعار ثابت دائمًا؛ و«اليوم» عام (تذكير صباحي مشترك).
-COURSE_STICKER_ROLES = ("SALAM", "HALF_HR", "OPEN", "EXCUSE_SHEIKH", "EXCUSE_TEACHER", "EXCUSE", "REMINDER", "TOMORROW")
+COURSE_STICKER_ROLES = ("SALAM", "HALF_HR", "OPEN", "EXCUSE_SHEIKH", "EXCUSE_TEACHER", "EXCUSE", "REMINDER", "TOMORROW", "FORM")
 COURSE_STICKERS: dict[str, dict[str, str]] = {}
 
 
@@ -1806,6 +1807,13 @@ async def send_attendance_forms(now: datetime | None = None):
                 claimed = claim_delivery(now.strftime("%Y-%m-%d"), *delivery_key)
                 if not claimed:
                     continue
+                form_sticker = sticker_for("FORM", course_name)
+                if form_sticker:
+                    try:
+                        await send_sticker(bot, chat_id, form_sticker)
+                        await asyncio.sleep(0.5)
+                    except Exception as se:      # تعذّر الملصق لا يمنع إرسال الاستمارة
+                        print(f"⚠️ تعذّر ملصق الاستمارة → {group_name}: {se}")
                 await send_text(bot, chat_id, text)
                 content_sent = True
                 print(f"✅ استمارة الحضور → {group_name} | {course_name}")
