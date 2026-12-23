@@ -1751,7 +1751,21 @@ def form_minutes(lesson: dict) -> int:
     return max(0, min(FORM_MAX_MIN, n))
 
 
-def build_attendance_form(course_name: str, link: str) -> str:
+FORM_DAYS_MAX = 60
+
+
+def form_days(lesson: dict) -> int | None:
+    """مهلة ملء الاستمارة بالأيام بعد المجلس («استمارة_مهلة» من اللوحة)، أو None = بلا مهلة."""
+    raw = str(lesson.get("استمارة_مهلة", "")).strip()
+    return int(raw) if raw.isdecimal() and int(raw) <= FORM_DAYS_MAX else None
+
+
+def form_day_label(d) -> str:
+    return f"{DAY_NAMES_AR[d.weekday()]} {LRE}{d.strftime('%d/%m/%Y')}{PDF}"
+
+
+def build_attendance_form(course_name: str, link: str, due=None) -> str:
+    due_line = f"\n{RLM}⏳ آخر أجل لملئها: {form_day_label(due)}، نهاية اليوم بتوقيت مكة.\n" if due else ""
     return (
         f"{BISMILLAH}\n\n"
         f"{RLM}📝 استمارة الحضور\n"
@@ -1759,9 +1773,99 @@ def build_attendance_form(course_name: str, link: str) -> str:
         f"{SEP}\n"
         f"{RLM}تفضلي رابط الاستمارة 👇\n\n"
         f"{link}\n"
+        f"{due_line}"
         f"{SEP}\n"
         "المدرسة النافعية لتحفيظ القرآن الكريم"
     )
+
+
+def build_form_last_day(course_name: str, link: str, session_day) -> str:
+    return (
+        f"{BISMILLAH}\n\n"
+        f"{RLM}⏳ تذكير: اليوم آخر أجل لملء استمارة الحضور\n"
+        f"🌿 {display_course_label(course_name)}\n"
+        f"{RLM}📅 مجلس {form_day_label(session_day)}\n"
+        f"{SEP}\n"
+        f"{link}\n\n"
+        f"{RLM}من ملأتها فلا حاجة إلى إعادتها، بارك الله فيكنّ.\n"
+        f"{SEP}\n"
+        "المدرسة النافعية لتحفيظ القرآن الكريم"
+    )
+
+
+# سجلّ ما أُرسل فعلًا من استمارات لها مهلة؛ منه وحده يُعرف ما يُذكَّر به في آخر يوم.
+def _form_due_db():
+    db = sqlite3.connect(STATE_DB, timeout=15)
+    db.execute("CREATE TABLE IF NOT EXISTS form_due (mode TEXT, chat_id INTEGER, course TEXT, session_day TEXT, "
+               "due TEXT, link TEXT, PRIMARY KEY (mode, chat_id, course, session_day))")
+    return db
+
+
+def remember_form_due(chat_id: int, course_name: str, session_day, due, link: str) -> None:
+    if DRY_RUN:
+        return
+    db = _form_due_db()
+    try:
+        with db:
+            db.execute("DELETE FROM form_due WHERE due < ?", ((session_day - timedelta(days=FORM_DAYS_MAX)).isoformat(),))
+            db.execute("INSERT OR REPLACE INTO form_due VALUES (?,?,?,?,?,?)", ("test" if TEST_MODE else "production", chat_id,
+                       course_name, session_day.isoformat(), due.isoformat(), link))
+    finally:
+        db.close()
+
+
+def forms_due_on(day) -> list[tuple]:
+    """(المجموعة، الدورة، تاريخ المجلس، الرابط) لما آخر أجله هذا اليوم. وللتجربة وحدها (TEST_MODE مع FORCE_SEND): كل ما لم يفت أجله."""
+    db = _form_due_db()
+    try:
+        return db.execute("SELECT chat_id, course, session_day, link FROM form_due WHERE mode = ? AND due "
+                          + (">=" if TEST_MODE and FORCE_SEND else "=") + " ? ORDER BY session_day",
+                          ("test" if TEST_MODE else "production", day.isoformat())).fetchall()
+    finally:
+        db.close()
+
+
+async def send_form_last_day(now: datetime | None = None):
+    """صباح آخر يوم من المهلة: تذكير واحد لكل مجموعة أُرسلت إليها الاستمارة."""
+    if not ATTENDANCE_FORMS:
+        return
+    now = now or datetime.now(TZ)
+    pending = forms_due_on(now.date())
+    if not pending:
+        return
+    bot = Bot(token=TOKEN)
+    try:
+        lessons = get_lessons()
+    except Exception as e:
+        await report_failure(bot, str(e))
+        raise
+    sent = 0
+    failures = 0
+    for chat_id, course_name, session_day, link in pending:
+        day = datetime.strptime(session_day, "%Y-%m-%d").date()
+        rows = [l for l in lessons if normalize_text(l.get("الدورة", "")) == normalize_text(course_name) and form_days(l) is not None]
+        if not rows:                                 # أُرشفت الدورة، أو أُوقفت استمارتها أو مهلتها
+            continue
+        same_day = [l for l in rows if day_number(l.get("اليوم", "")) == day.weekday()]
+        if same_day and all(session_day in l.get("استمارة_ملغاة", "").split(",") for l in same_day):
+            continue                                 # أُلغي المجلس بعد إرسال استمارته
+        link = next((l["استمارة"] for l in rows if l.get("استمارة", "").strip()), link)      # الرابط المصحَّح إن غُيّر
+        key = (now.strftime("%Y-%m-%d"), "form_last", chat_id, normalize_text(course_name), session_day)
+        claimed = False
+        try:
+            claimed = claim_delivery(*key)
+            if not claimed:
+                continue
+            await send_text(bot, chat_id, build_form_last_day(course_name, link, day))
+            print(f"✅ تذكير آخر أجل للاستمارة → {fmt_dest(chat_id)} | {course_name}")
+            sent += 1
+        except Exception as e:
+            if claimed and not isinstance(e, NetworkError):
+                release_delivery(*key)
+            failures += 1
+            print(f"❌ فشل تذكير آخر أجل للاستمارة → {fmt_dest(chat_id)}: {e}")
+    if failures and not sent:
+        raise RuntimeError(f"فشلت جميع محاولات تذكير آخر أجل للاستمارة ({failures})")
 
 
 async def send_attendance_forms(now: datetime | None = None):
@@ -1798,7 +1902,9 @@ async def send_attendance_forms(now: datetime | None = None):
             if elapsed is None or not (wait <= elapsed < wait + FORM_GRACE_MIN):
                 continue
         course_name = lesson.get("الدورة", "").strip()
-        text = build_attendance_form(course_name, link)
+        days = form_days(lesson)
+        due = now.date() + timedelta(days=days) if days is not None else None
+        text = build_attendance_form(course_name, link, due)
         for group_name, chat_id in get_all_course_chat_ids(lesson):
             delivery_key = ("form", chat_id, day_number(lesson.get("اليوم", "")), h, m, normalize_text(course_name))
             claimed = False
@@ -1818,6 +1924,11 @@ async def send_attendance_forms(now: datetime | None = None):
                 content_sent = True
                 print(f"✅ استمارة الحضور → {group_name} | {course_name}")
                 sent += 1
+                if days:                             # مهلة 0 = اليوم نفسه، فلا تذكير ثانيًا
+                    try:
+                        remember_form_due(chat_id, course_name, now.date(), due, link)
+                    except Exception as re_:         # تعذّر الحفظ يُسقط التذكير وحده، لا الاستمارة
+                        print(f"⚠️ لن يُذكَّر بآخر أجل → {group_name}: {re_}")
             except Exception as e:
                 if claimed and not content_sent and not isinstance(e, NetworkError):
                     release_delivery(now.strftime("%Y-%m-%d"), *delivery_key)
@@ -2069,6 +2180,16 @@ async def run_scheduler():
         misfire_grace_time=60,
     )
 
+    # تذكير آخر أجل للاستمارة — 9 صباحًا بتوقيت مكة، ويُعاد الفحص حتى 11:45 لتعويض تعذّر أو إعادة تشغيل (لا يتكرر الإرسال)
+    scheduler.add_job(
+        send_form_last_day,
+        CronTrigger(hour="9-11", minute="*/15", timezone="Asia/Riyadh"),
+        id="forms_last",
+        name="تذكير آخر أجل للاستمارة",
+        max_instances=1,
+        misfire_grace_time=300,
+    )
+
     # تذكير المعلمات بتحديد موعد التعويض — كل ساعة (اللوحة تقرّر من يستحق)
     scheduler.add_job(
         ping_makeup_reminders,
@@ -2128,6 +2249,8 @@ if __name__ == "__main__":
         asyncio.run(send_morning_reminders())
     elif mode == "forms":
         asyncio.run(send_attendance_forms())
+    elif mode == "forms_last":
+        asyncio.run(send_form_last_day())
     else:
         print(f"❌ وضع غير معروف: {mode}")
         sys.exit(1)
