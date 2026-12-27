@@ -18,6 +18,7 @@
     /roles_open اسم الحصة
     /roles_name اسم الحصة
     /roles_limit 15
+    /roles_add اسم الطالبة (تسجيل دور لمن لم تستطع التسجيل بنفسها)
     /roles_assign و /roles_unassign بالرد على رسالة المعلمة
     /roles_setsticker open أو next أو finish بالرد على الملصق
 
@@ -135,6 +136,11 @@ def init_db():
           result TEXT NOT NULL DEFAULT '',
           done_at TEXT NOT NULL,
           PRIMARY KEY(cmd_id, created_at));
+        CREATE TABLE IF NOT EXISTS undo_log(                 -- ما حسمته المعلمة (اكتمل/غائبة/معتذرة) ليمكن التراجع عنه
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+          entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+          status TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS stickers(
           scope_chat_id INTEGER NOT NULL DEFAULT 0,
           event TEXT NOT NULL,
@@ -230,7 +236,11 @@ def build_snapshot(db, sid):
         return None
     rows = db.execute("""SELECT user_id,display_name,username,queue_type,status,position,registered_at
                          FROM entries WHERE session_id=? ORDER BY queue_type,position""", (sid,)).fetchall()
+    undo = undo_target(db, sid)
     return {
+        "queue_edit": 1,                 # تعلم اللوحة أن هذا البوت يدعم التراجع والإضافة وتغيير الترتيب
+        "undo": {"user_id": undo["user_id"], "display_name": undo["display_name"], "status": undo["status"]} if undo else None,
+        "opened_by_id": int(s["opened_by"] or 0),
         "session_key": s["session_key"], "chat_id": s["chat_id"], "thread_id": s["thread_id"],
         "course": s["course"], "opened_by": s["teacher"] or "", "opened_at": s["created_at"],
         "ended_at": s["ended_at"] or "", "status": s["status"], "capacity": s["capacity"],
@@ -341,7 +351,7 @@ def execute_panel_command(cmd):
                 raise _Early("انتهت الجلسة.")
             if action not in PANEL_ACTIONS:
                 raise _Early("إجراء غير مدعوم.")
-            result, announce = apply_manager_action(db, s, action, cmd.get("expect_user"))
+            result, announce = apply_manager_action(db, s, action, cmd.get("expect_user"), str(cmd.get("arg") or ""))
             ok = True
         except _Early as early:
             db.rollback()
@@ -353,7 +363,8 @@ def execute_panel_command(cmd):
 
 
 PANEL_ACTIONS = {"start", "regtoggle", "done", "absent", "excusenow", "defer", "next", "pause", "limitup",
-                 "limitdown", "waittoggle", "finish", "reopen", "approve"}
+                 "limitdown", "waittoggle", "finish", "reopen", "approve", "undo", "add", "moveup", "movedown", "movefirst",
+                 "remove"}
 
 
 async def handle_panel_command(bot, cmd):
@@ -492,7 +503,10 @@ def student_keyboard(sid, status, waitlist_open, reg_closed=False):
     return InlineKeyboardMarkup([[InlineKeyboardButton("📋 عرض اللائحة", callback_data=f"roles:list:{sid}")]])
 
 
-def manager_keyboard(sid, status, waitlist_open, reg_closed=False):
+UNDO_AR = {"done": "اكتمل", "absent": "غائبة", "excused": "معتذرة"}
+
+
+def manager_keyboard(sid, status, waitlist_open, reg_closed=False, undo=None):
     if status == "review":
         return InlineKeyboardMarkup([
             [InlineKeyboardButton("✅ اعتماد التقرير", callback_data=f"roles:approve:{sid}"),
@@ -505,10 +519,15 @@ def manager_keyboard(sid, status, waitlist_open, reg_closed=False):
         control = [InlineKeyboardButton("▶️ بدء الأدوار", callback_data=f"roles:start:{sid}"), reg_btn]
     else:
         control = [reg_btn, InlineKeyboardButton("⏸ إيقاف مؤقت", callback_data=f"roles:pause:{sid}")]
+    undo_row = []
+    if undo:                             # يحمل الزر معرّف الطالبة: ضغطة مكررة لا تتراجع عن طالبة أخرى
+        undo_row = [[InlineKeyboardButton(f"↩️ تراجع: {undo['display_name'][:24]} ({UNDO_AR[undo['status']]})",
+                                          callback_data=f"roles:undo:{sid}:{undo['user_id']}")]]
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("✅ اكتمل الدور", callback_data=f"roles:done:{sid}"),
          InlineKeyboardButton("⏭ غائبة", callback_data=f"roles:absent:{sid}")],
         [InlineKeyboardButton("♻️ معتذرة", callback_data=f"roles:excusenow:{sid}")],
+        *undo_row,
         [InlineKeyboardButton("🔄 إلى آخر اللائحة", callback_data=f"roles:defer:{sid}"),
          InlineKeyboardButton("▶️ استدعاء الحالية", callback_data=f"roles:next:{sid}")],
         control,
@@ -654,7 +673,7 @@ async def _refresh_now(context, sid):
         student = student_text(db, sid)
         manager = manager_text(db, sid)
         sk = student_keyboard(sid, s["status"], bool(s["waitlist_open"]), bool(s["registration_closed"]))
-        mk = manager_keyboard(sid, s["status"], bool(s["waitlist_open"]), bool(s["registration_closed"]))
+        mk = manager_keyboard(sid, s["status"], bool(s["waitlist_open"]), bool(s["registration_closed"]), undo_target(db, sid))
     common = dict(chat_id=s["chat_id"], parse_mode=ParseMode.HTML)
     if s["message_id"]:
         await edit_message_safe(context.bot, message_id=s["message_id"], text=student, reply_markup=sk, **common)
@@ -784,6 +803,31 @@ async def limit_command(update, context):
     await update.effective_message.reply_text(f"الحد الأساسي الآن: {value}")
 
 
+async def add_command(update, context):
+    if not await is_allowed_manager(update, context):
+        await deny(update.effective_message); return
+    chat_id, thread_id = scope(update)
+    announce, sid = False, None
+    with closing(db_connect()) as db:
+        db.execute("BEGIN IMMEDIATE")
+        s = active_session(db, chat_id, thread_id)
+        try:
+            if not s:
+                raise _Early("لا توجد جلسة أدوار مفتوحة هنا.")
+            answer, announce = apply_manager_action(db, s, "add", None, " ".join(context.args or []))
+            sid = s["id"]
+        except _Early as early:
+            db.rollback()
+            answer = str(early)
+    await update.effective_message.reply_text(answer)
+    if sid is None:
+        return
+    schedule_push(sid)
+    request_refresh(context, sid)
+    if announce:
+        await announce_current(context, sid)
+
+
 async def open_command(update, context):
     if update.effective_chat.type == "private":
         await update.effective_message.reply_text("افتحي الجلسة من داخل المجموعة أو الموضوع."); return
@@ -901,6 +945,61 @@ def advance(db, sid):
     return row
 
 
+def undo_target(db, sid):
+    """آخر من حُسم دورها بيد المعلمة وما زالت على ذلك؛ من سجّلت من جديد بعد غيابها لا يُتراجع عنها."""
+    return db.execute("""SELECT u.id AS log_id, u.status, e.id AS entry_id, e.user_id, e.display_name
+                         FROM undo_log u JOIN entries e ON e.id=u.entry_id
+                         WHERE u.session_id=? AND e.status=u.status ORDER BY u.id DESC LIMIT 1""", (sid,)).fetchone()
+
+
+def add_manual_entry(db, s, name):
+    """تسجيل طالبة بالاسم بيد المعلمة. معرّفها سالب داخل الجلسة لأنها بلا حساب تيليغرام مرتبط. يعيد نوع القائمة."""
+    sid, name = s["id"], " ".join((name or "").split())
+    if not 2 <= len(name) <= 60:
+        raise _Early("اكتبي اسم الطالبة (من حرفين إلى 60 حرفًا).")
+    if s["status"] not in ("open", "running", "paused"):
+        raise _Early("لا تُضاف طالبة في هذه المرحلة؛ عودي إلى الجلسة أولًا.")
+    names = {" ".join(r["display_name"].split()) for r in db.execute(
+        "SELECT display_name FROM entries WHERE session_id=? AND status IN ('waiting','current')", (sid,))}
+    if name in names:
+        raise _Early("هذا الاسم مسجل في اللائحة بالفعل.")
+    taken = db.execute("SELECT COUNT(*) FROM entries WHERE session_id=? AND queue_type='main' AND status IN ('waiting','current')",
+                       (sid,)).fetchone()[0]
+    queue_type = "main" if taken < s["capacity"] else "waitlist"
+    db.execute("""INSERT INTO entries(session_id,user_id,display_name,username,queue_type,position,status,registered_at)
+                  VALUES(?,(SELECT MIN(0,COALESCE(MIN(user_id),0))-1 FROM entries WHERE session_id=?),?,NULL,?,
+                         (SELECT COALESCE(MAX(position),0)+1 FROM entries WHERE session_id=?),'waiting',?)""",
+               (sid, sid, name, queue_type, sid, now_iso()))
+    return queue_type
+
+
+def waiting_entry(db, sid, arg):
+    try:
+        uid = int(arg)
+    except (TypeError, ValueError):
+        raise _Early("لم تُحدَّد الطالبة.")
+    row = db.execute("SELECT * FROM entries WHERE session_id=? AND user_id=? AND status='waiting'", (sid, uid)).fetchone()
+    if not row:
+        raise _Early("لم تعد هذه الطالبة في لائحة الانتظار؛ حدّثي الصفحة.")
+    return row
+
+
+def move_entry(db, sid, action, row):
+    """يبدّل موضع طالبة تنتظر داخل قائمتها. تُوزَّع المواضع نفسها على الترتيب الجديد فلا تتأثر بقية الجلسة."""
+    rows = db.execute("SELECT id,position FROM entries WHERE session_id=? AND queue_type=? AND status='waiting' ORDER BY position",
+                      (sid, row["queue_type"])).fetchall()
+    ids, slots = [r["id"] for r in rows], [r["position"] for r in rows]
+    i = ids.index(row["id"])
+    j = {"moveup": i - 1, "movedown": i + 1, "movefirst": 0}[action]
+    if not 0 <= j < len(ids) or i == j:
+        raise _Early("لا يمكن نقلها أبعد من ذلك.")
+    ids.insert(j, ids.pop(i))
+    for k, eid in enumerate(ids, 1):                       # مواضع مؤقتة سالبة: الموضع فريد داخل الجلسة
+        db.execute("UPDATE entries SET position=? WHERE id=?", (-k, eid))
+    for eid, pos in zip(ids, slots):
+        db.execute("UPDATE entries SET position=? WHERE id=?", (pos, eid))
+
+
 async def announce_current(context, sid):
     with closing(db_connect()) as db:
         s = db.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
@@ -912,14 +1011,16 @@ async def announce_current(context, sid):
         return
     await send_sticker_event(context, s, "next")
     # إشارة بالضغط على الاسم: يصل الطالبة إشعار من تيليغرام فتنتبه لاستدعائها
-    display_name = f'<a href="tg://user?id={int(current["user_id"])}">{html.escape(current["display_name"])}</a>'
+    display_name = html.escape(current["display_name"])
+    if int(current["user_id"]) > 0:                          # المضافة بالاسم لا حساب لها يُشار إليه
+        display_name = f'<a href="tg://user?id={int(current["user_id"])}">{display_name}</a>'
     text = f"{CALL_EMOJI} الدور الحالي: <b>{display_name}</b>"
     if following:
         text += f"\nتستعد بعدها: {html.escape(following['display_name'])}"
     await context.bot.send_message(s["chat_id"], text, parse_mode=ParseMode.HTML, **session_scope(s))
 
 
-def apply_manager_action(db, s, action, expect_user=None):
+def apply_manager_action(db, s, action, expect_user=None, arg=""):
     """ينفّذ إجراء المعلمة على جلسة داخل معاملة مفتوحة، ويُنهيها بـ commit. يعيد (نص الرد، هل يُعلَن الدور الحالي)."""
     sid = s["id"]
     announce = False
@@ -947,6 +1048,8 @@ def apply_manager_action(db, s, action, expect_user=None):
             raise _Early("لا يوجد دور حالي.")
         db.execute("UPDATE entries SET status=? WHERE id=?",
                    ("excused" if action == "excusenow" else action, current["id"]))
+        db.execute("INSERT INTO undo_log(session_id,entry_id,status) VALUES(?,?,?)",
+                   (sid, current["id"], "excused" if action == "excusenow" else action))
         promote_waitlist(db, sid); advance(db, sid); announce = True
     elif action == "defer":
         current = current_entry(db, sid)
@@ -959,6 +1062,36 @@ def apply_manager_action(db, s, action, expect_user=None):
         advance(db, sid); announce = True
     elif action == "next":
         advance(db, sid); announce = True
+    elif action == "undo":
+        if s["status"] not in ("open", "running", "paused"):
+            raise _Early("عودي إلى الجلسة أولًا ثم تراجعي.")
+        last = undo_target(db, sid)
+        if not last:
+            raise _Early("لا يوجد ما يُتراجع عنه.")
+        if arg and str(last["user_id"]) != arg:
+            raise _Early("تغيّرت اللائحة؛ حدّثي الصفحة ثم أعيدي المحاولة.")
+        db.execute("UPDATE entries SET status='waiting' WHERE session_id=? AND status='current'", (sid,))   # تبقى أول المنتظرات
+        db.execute("UPDATE entries SET status='current',queue_type='main' WHERE id=?", (last["entry_id"],))
+        db.execute("DELETE FROM undo_log WHERE id=?", (last["log_id"],))
+        announce = True
+        answer = f"عاد الدور إلى {last['display_name']}."
+    elif action == "add":
+        queue_type = add_manual_entry(db, s, arg)
+        answer = "أُضيفت إلى الأدوار الأساسية." if queue_type == "main" else "أُضيفت إلى قائمة الانتظار."
+        if s["status"] == "running" and queue_type == "main" and not current_entry(db, sid):
+            advance(db, sid); announce = True
+    elif action in {"moveup", "movedown", "movefirst"}:
+        if s["status"] not in ("open", "running", "paused"):
+            raise _Early("لا يتغير الترتيب في هذه المرحلة.")
+        move_entry(db, sid, action, waiting_entry(db, sid, arg))
+        answer = "تغيّر الترتيب."
+    elif action == "remove":
+        row = waiting_entry(db, sid, arg)
+        if row["user_id"] > 0:
+            raise _Early("لا تُحذف إلا من أضفتِها بالاسم.")
+        db.execute("DELETE FROM entries WHERE id=?", (row["id"],))
+        promote_waitlist(db, sid)
+        answer = "حُذف الاسم من اللائحة."
     elif action == "pause":
         new_status = "running" if s["status"] == "paused" else "paused"
         db.execute("UPDATE sessions SET status=? WHERE id=?", (new_status, sid))
@@ -994,8 +1127,8 @@ async def _callback_impl(update, context):
     q = update.callback_query
     announce = False
     try:
-        _, action, raw_sid = q.data.split(":", 2)
-        sid = int(raw_sid)
+        _, action, raw_sid, *extra = q.data.split(":")
+        sid, arg = int(raw_sid), (extra[0] if extra else "")
     except Exception:
         raise _Early("زر غير صالح.")
     tg_admin = False
@@ -1084,7 +1217,7 @@ async def _callback_impl(update, context):
         else:
             if not manager:
                 raise _Early("هذه الأداة خاصة بإدارة هذا الموضوع.")
-            answer, announce = apply_manager_action(db, s, action)
+            answer, announce = apply_manager_action(db, s, action, None, arg)
             db.commit()
     await safe_answer(q, answer)                                  # أولًا: تصل الاستجابة للطالبة فورًا
     if action != "list":
@@ -1333,6 +1466,7 @@ def register_roles(application, *, group=0):
         "roles_open": open_command,
         "roles_name": name_command,
         "roles_limit": limit_command,
+        "roles_add": add_command,
         "roles_assign": assign_command,
         "roles_unassign": unassign_command,
         "roles_setsticker": set_sticker_command,
@@ -1343,7 +1477,7 @@ def register_roles(application, *, group=0):
     for command, handler in commands.items():
         application.add_handler(CommandHandler(command, handler, filters=groups_only), group=group)
     application.add_handler(
-        CallbackQueryHandler(callback, pattern=r"^roles:[a-z]+:[0-9]+$"),
+        CallbackQueryHandler(callback, pattern=r"^roles:[a-z]+:[0-9]+(:-?[0-9]+)?$"),
         group=group,
     )
     application.bot_data["roles_registered"] = True
