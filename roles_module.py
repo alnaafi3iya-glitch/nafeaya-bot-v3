@@ -743,7 +743,10 @@ def sticker_id(db, chat_id, event):
     return row["file_id"] if row else None
 
 
-BUNDLED_STICKERS = {"open": Path(__file__).resolve().parent / "assets" / "roles_open.webp"}
+_ASSETS = Path(__file__).resolve().parent / "assets"
+BUNDLED_STICKERS = {"open": _ASSETS / "roles_open.webp",
+                    "finish": _ASSETS / "kaffarat_majlis.webp"}      # كفارة المجلس بعد التقرير
+_panel_stickers = {"at": 0.0, "data": {}}
 _bundled_ids = {}          # event -> file_id بعد أول رفع (يوفّر إعادة الرفع)
 
 
@@ -768,7 +771,38 @@ async def _send_bundled_sticker(context, s, event):
         return False
 
 
+def _fetch_stickers():
+    r = requests.get(f"{PANEL_URL}/api/stickers.json", headers={"Authorization": f"Bearer {PANEL_API_KEY}"}, timeout=8)
+    r.raise_for_status()
+    return r.json()
+
+
+async def closing_sticker(course):
+    """ملصق كفارة المجلس المفعّل في اللوحة: الخاص بالدورة ثم العام، أو None. أي عطل يترك آخر ما عُرف."""
+    if not panel_enabled():
+        return None
+    import time
+    if not _panel_stickers["at"] or time.monotonic() - _panel_stickers["at"] > 60:
+        try:
+            _panel_stickers["data"] = await asyncio.to_thread(_fetch_stickers)
+        except Exception as exc:
+            log.warning("تعذرت قراءة ملصقات اللوحة: %s", exc)
+        _panel_stickers["at"] = time.monotonic()
+    data = _panel_stickers["data"]
+    for name, roles in (data.get("course_stickers") or {}).items():
+        if _norm_course(name) == _norm_course(course) and roles.get("KAFFARA"):
+            return roles["KAFFARA"]
+    return (data.get("stickers") or {}).get("KAFFARA")
+
+
 async def send_sticker_event(context, s, event):
+    chosen = await closing_sticker(s["course"]) if event == "finish" else None
+    if chosen:
+        try:
+            await context.bot.send_sticker(s["chat_id"], chosen, **session_scope(s))
+            return True
+        except (BadRequest, Forbidden):
+            log.exception("رفض تيليغرام ملصق كفارة المجلس المضبوط في اللوحة؛ يُستعمل ما بعده")
     with closing(db_connect()) as db:
         file_id = sticker_id(db, s["chat_id"], event)
     if not file_id:
@@ -934,8 +968,7 @@ async def open_command(update, context):
                 return
             await repost_session_messages(context.bot, sid_existing, chat_id, thread_id)
             await update.effective_message.reply_text(
-                "توجد جلسة مفتوحة بالفعل؛ أُعيد نشر لوحتها في هذا الموضوع.\n" + _auto().why_not(existing["course"]),
-                reply_markup=adopt_keyboard(sid_existing))
+                "توجد جلسة مفتوحة بالفعل؛ أُعيد نشر لوحتها في هذا الموضوع.")
         except Exception:
             log.exception("تعذر إعادة نشر لوحة الجلسة")
             await update.effective_message.reply_text("توجد جلسة مفتوحة، وتعذر إعادة نشر لوحتها. تحققي من صلاحيات البوت في الموضوع.")
@@ -975,8 +1008,6 @@ async def open_command(update, context):
         schedule_push(sid)
         await refresh(context, sid)
         await offer_start(context.bot, sid)
-        if not manager and not s["auto"]:        # لا أزرار للمعلمة في المجموعة ولا يديرها البوت: يُقال السبب ويُعرض الحل
-            await update.effective_message.reply_text(_auto().why_not(title), reply_markup=adopt_keyboard(sid))
     except Exception:
         with closing(db_connect()) as db:                       # جلسة بلا رسائل تحجز الموضوع؛ تُنهى كي لا تمنع المحاولة التالية
             db.execute("UPDATE sessions SET status='finished',ended_at=? WHERE id=? AND message_id IS NULL",
@@ -1004,15 +1035,11 @@ def manager_message_wanted(sid):
         return not db.execute("SELECT auto FROM sessions WHERE id=?", (sid,)).fetchone()["auto"]
 
 
-def adopt_keyboard(sid):
-    return InlineKeyboardMarkup([[btn("🤖 ليُدِر البوت هذه الجلسة", f"roles:adopt:{sid}", "primary")]])
-
-
-async def hand_to_bot(bot, sid, force=False):
-    """جلسة لم تبدأ أدوارها بعد: يتسلّمها البوت بأسمائها، إن فُعّلت حصتها في اللوحة أو طلبته الإدارة (force). يعيد: هل يديرها البوت؟"""
+async def hand_to_bot(bot, sid):
+    """جلسة قديمة لا يديرها البوت ولم تبدأ أدوارها: يتسلّمها بأسمائها. يعيد: هل يديرها البوت؟"""
     with closing(db_connect()) as db:
         s = db.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
-        if s["auto"] or s["status"] != "open" or not _auto().mark(db, sid, s["course"], force=force):
+        if s["auto"] or s["status"] != "open" or not _auto().mark(db, sid, s["course"]):
             return bool(s["auto"])
         db.execute("UPDATE sessions SET management_message_id=NULL WHERE id=?", (sid,))
         db.commit()
@@ -1299,18 +1326,6 @@ async def _callback_impl(update, context):
         await _auto().ask_answer(update, context, sid, action == "askyes"); return
     if action in _auto().STUDENT_ACTIONS:
         await _auto().student_action(update, context, action, sid, arg); return
-    if action == "adopt":
-        chat = q.message.chat.id
-        if q.from_user.id not in ADMIN_IDS and not await is_chat_admin(context.bot, chat, q.from_user.id):
-            raise _Early("هذا الزر للإدارة.")
-        if not await hand_to_bot(context.bot, sid, force=True):
-            raise _Early("بدأت الأدوار أو انتهت الجلسة؛ لا يمكن تسليمها للبوت الآن.")
-        await safe_answer(q, "يدير البوت هذه الجلسة الآن.")
-        await _auto()._delete(context, chat, q.message.message_id)
-        schedule_push(sid)
-        await refresh(context, sid)
-        await offer_start(context.bot, sid)
-        return
     tg_admin = False
     if action not in {"join", "cancel", "excuse", "list"} and q.from_user.id not in ADMIN_IDS:
         tg_admin = (await is_chat_admin(context.bot, q.message.chat.id, q.from_user.id)

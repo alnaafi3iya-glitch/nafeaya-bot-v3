@@ -1,6 +1,6 @@
 """الإدارة الآلية للأدوار: ينادي البوت الطالبات بالترتيب دون ضغط من المعلمة.
 
-تُفعَّل لكل حصة من اللوحة (صفحة تشغيل الأدوار). البوت لا يسمع التلاوة، فيعتمد على زرين: «أنا حاضرة» و«أنهيت دوري».
+مفعّلة في كل الجلسات، ومُددها من اللوحة (صفحة تشغيل الأدوار). البوت لا يسمع التلاوة، فيعتمد على زرين: «أنا حاضرة» و«أنهيت دوري».
 الحالة كلها محفوظة في قاعدة الأدوار، فلا تضيع بإعادة تشغيل البوت.
 
 المراحل (sessions.phase): calling نداء ينتظر الحضور | reading تقرأ | idle انتهت اللائحة | paused توقف مؤقت.
@@ -33,21 +33,10 @@ END_NOTE = {"teacher": "أنهت المعلمة الحصة.", "cut": "توقفت
 
 
 # ───────────── الإعداد ─────────────
-def why_not(course):
-    """سبب عدم إدارة البوت لهذه الحصة، بعبارة تصلح للإدارة."""
-    data = R._settings_cache["data"]
-    if not R.panel_enabled() or data is None:
-        return "تعذّر على البوت قراءة إعدادات اللوحة."
-    names = (data.get("manage") or {}).get("courses") or []
-    return ("لم تُحدَّد أي حصة في اللوحة ليديرها البوت." if not names else
-            f"«{course}» ليست من الحصص المحدَّدة في اللوحة ({'، '.join(names[:5])}).")
-
-
-def config_for(course):
-    """مُدد الإدارة الآلية إن فُعّلت لهذه الحصة في اللوحة، وإلا None. تُقرأ من آخر إعدادات جُلبت."""
+def minutes():
+    """مُدد الإدارة الآلية من اللوحة، وإلا فالافتراضية."""
     m = (R._settings_cache["data"] or {}).get("manage")
-    if not isinstance(m, dict) or R._norm_course(course) not in [R._norm_course(c) for c in m.get("courses") or []]:
-        return None
+    m = m if isinstance(m, dict) else {}
     out = {}
     for k, d in DEFAULTS.items():
         try:
@@ -57,16 +46,13 @@ def config_for(course):
     return out
 
 
-def mark(db, sid, course, start=None, times="", force=False):
-    """يجعل جلسة جديدة آلية إن كانت حصتها كذلك. حصة تُرسل إلى عدة مجموعات يدير البوت أولاها، كي لا ينادي طالبتين معًا."""
-    cfg = config_for(course) or (dict(DEFAULTS) if force else None)      # force: طلبته الإدارة لهذه الجلسة وحدها
-    if not cfg:
-        return False
+def mark(db, sid, course, start=None, times=""):
+    """يدير البوت كل جلسة. ويُستثنى تكرار الحصة نفسها في مجموعة ثانية، كي لا ينادي طالبتين معًا."""
     stamp = start.isoformat() if start else None
     if start and db.execute("SELECT 1 FROM sessions WHERE auto=1 AND course=? AND auto_start=? AND id<>?", (course, stamp, sid)).fetchone():
         return False
     db.execute("UPDATE sessions SET auto=1,auto_start=?,auto_cfg=? WHERE id=?",
-               (stamp, json.dumps({**cfg, "times": times}, ensure_ascii=False), sid))
+               (stamp, json.dumps({**minutes(), "times": times}, ensure_ascii=False), sid))
     return True
 
 
