@@ -141,6 +141,18 @@ def init_db():
           session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
           entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
           status TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS student_names(            -- الاسم العربي لكل حساب (roles_names.py)
+          user_id INTEGER PRIMARY KEY,
+          name TEXT NOT NULL,
+          source TEXT NOT NULL DEFAULT 'self',             -- self كتبته الطالبة | admin من اللوحة، ويغلب
+          updated_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS name_asks(
+          session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+          user_id INTEGER NOT NULL,
+          chat_id INTEGER NOT NULL,
+          message_id INTEGER,
+          created_at TEXT NOT NULL,
+          PRIMARY KEY(session_id,user_id));
         CREATE TABLE IF NOT EXISTS asks(                     -- «هل سيكون أخذ أدوار في هذا المجلس؟» بانتظار جواب المعلمة
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           chat_id INTEGER NOT NULL,
@@ -449,6 +461,11 @@ _COMMAND_BOT = {"bot": None}
 def _auto():
     import roles_auto                    # يستورد هذا الملف، فيُحمَّل عند الحاجة
     return roles_auto
+
+
+def _names():
+    import roles_names
+    return roles_names
 
 
 def start_command_loop(application):
@@ -1359,21 +1376,22 @@ async def _callback_impl(update, context):
             pos = db.execute(
                 "SELECT COALESCE(MAX(position),0)+1 FROM entries WHERE session_id=?",
                 (sid,)).fetchone()[0]
+            shown = _names().name_of(db, q.from_user)
             if existing:
                 db.execute("""UPDATE entries SET display_name=?,username=?,queue_type=?,position=?,
                               status='waiting',misses=0,registered_at=? WHERE id=?""",
-                           (q.from_user.full_name, q.from_user.username, queue_type, pos, now_iso(), existing["id"]))
+                           (shown, q.from_user.username, queue_type, pos, now_iso(), existing["id"]))
             else:
                 db.execute("""INSERT INTO entries(session_id,user_id,display_name,username,queue_type,position,
                               status,registered_at) VALUES(?,?,?,?,?,?,'waiting',?)""",
-                           (sid, q.from_user.id, q.from_user.full_name or "مشاركة", q.from_user.username,
+                           (sid, q.from_user.id, shown, q.from_user.username,
                             queue_type, pos, now_iso()))
             if s["status"] == "running" and queue_type == "main" and not current_entry(db, sid):
                 advance(db, sid); announce = True              # الجلسة جارية ولا أحد حاليًا: تتقدم المتأخرة فورًا
             db.commit()
             try:                                                # من أخذت دورًا فهي من طالبات الحصة؛ لا يؤثر فيه أي عطل
                 import students_module
-                students_module.add_member(s["course"], q.from_user.id, q.from_user.full_name,
+                students_module.add_member(s["course"], q.from_user.id, shown,
                                            q.from_user.username, "roles")
             except Exception:
                 log.exception("تعذر تسجيل انتماء الطالبة من الأدوار")
@@ -1439,6 +1457,11 @@ async def _callback_impl(update, context):
             await announce_current(context, sid)
     except TelegramError:
         log.exception("تعذر إرسال إشعار الأدوار بعد تنفيذ الإجراء")
+    if action == "join":
+        try:
+            await _names().ask_if_needed(context, sid, q.from_user)
+        except TelegramError:
+            log.exception("تعذر سؤال الطالبة عن اسمها العربي")
 
 
 def report_text(db, sid, preview=False):
@@ -1673,6 +1696,7 @@ def register_roles(application, *, group=0):
         groups_only = groups_only & filters.Chat(chat_id=ALLOWED_CHAT_IDS)
     for command, handler in commands.items():
         application.add_handler(CommandHandler(command, handler, filters=groups_only), group=group)
+    _names().register(application, groups_only)
     application.add_handler(
         CallbackQueryHandler(callback, pattern=r"^roles:[a-z]+:[0-9]+(:-?[0-9]+)?$"),
         group=group,

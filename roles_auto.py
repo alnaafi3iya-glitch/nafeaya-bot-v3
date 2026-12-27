@@ -584,6 +584,8 @@ async def tick_session(ctx, sid, now):
 async def tick(ctx, now=None):
     now = now or datetime.now(R.TZ)
     await expire_asks(ctx, now)
+    await R._names().expire(ctx, now)
+    await R._names().sync(ctx)
     with closing(R.db_connect()) as db:
         ids = [r[0] for r in db.execute("SELECT id FROM sessions WHERE auto=1 AND status IN ('open','running','paused')")]
     for sid in ids:
