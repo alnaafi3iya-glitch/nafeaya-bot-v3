@@ -1456,7 +1456,7 @@ def report_text(db, sid, preview=False):
         FLORAL_DIVIDER,
         "",
         f"🎙️ الحصة: <b>{html.escape(s['course'])}</b>",
-        f"👩‍🏫 المعلمة: <b>{html.escape('، '.join(p.strip() for p in (s['teacher'] or '—').split('👑')))}</b> 👑",
+        f"👑 المعلمة: <b>{html.escape('، '.join(p.strip() for p in (s['teacher'] or '—').split('👑')))}</b>",
         f"📅 التاريخ: <b>{started.strftime('%d/%m/%Y')}</b>",
         f"🕰 وقت الفتح: <b>{started.strftime('%H:%M')}</b>",
     ]
