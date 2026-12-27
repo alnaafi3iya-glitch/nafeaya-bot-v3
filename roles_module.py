@@ -1444,12 +1444,9 @@ async def _callback_impl(update, context):
 def report_text(db, sid, preview=False):
     s = db.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
     rows = db.execute("SELECT * FROM entries WHERE session_id=? ORDER BY registered_at,id", (sid,)).fetchall()
-    groups = [({"done"}, "👈 أتممن أدوارهن"),
-              ({"absent"}, "👈 غائبات عند النداء"),
-              ({"excused"}, "👈 معتذرات"),
-              ({"cancelled"}, "👈 ألغين أدوارهن"),
-              ({"waiting", "current"}, "👈 لم يصلهن الدور" if s["auto"] else "👈 لم تُحسم أدوارهن")]
-    mark = {"done": "✅", "absent": "❌", "excused": "♻️", "cancelled": "↩️", "waiting": "⌛", "current": "⌛"}
+    pending = "لم يصلها الدور" if s["auto"] else "لم يُحسم دورها"
+    marks = [({"done"}, "✅", "أتمّت دورها"), ({"absent"}, "❌", "غائبة عند النداء"), ({"excused"}, "♻️", "معتذرة"),
+             ({"cancelled"}, "↩️", "ألغت دورها"), ({"waiting", "current"}, "⌛", pending)]
     started = datetime.fromisoformat(s["created_at"]).astimezone(TZ)
     heading = "🔎 <b>معاينة تقرير الحصة</b>" if preview else "📋 <b>التقرير النهائي للحصة</b>"
     parts = [
@@ -1459,38 +1456,22 @@ def report_text(db, sid, preview=False):
         FLORAL_DIVIDER,
         "",
         f"🎙️ الحصة: <b>{html.escape(s['course'])}</b>",
-        f"👩‍🏫 المعلمة: <b>{html.escape('، '.join(p.strip() for p in (s['teacher'] or '—').split('👑')))}</b>",
+        f"👩‍🏫 المعلمة: <b>{html.escape('، '.join(p.strip() for p in (s['teacher'] or '—').split('👑')))}</b> 👑",
         f"📅 التاريخ: <b>{started.strftime('%d/%m/%Y')}</b>",
         f"🕰 وقت الفتح: <b>{started.strftime('%H:%M')}</b>",
     ]
     if s["stop_reason"]:
         parts.append(f"ℹ️ {_auto().END_NOTE.get(s['stop_reason'], '')}")
-    for statuses, label in groups:
+    names, key = [], []                     # لائحة واحدة أمام كل اسم علامته، ثم مفتاح لما ظهر فيها من العلامات فقط
+    for statuses, mark, label in marks:
         chosen = [r for r in rows if r["status"] in statuses]
+        names += [f"<b>{html.escape(r['display_name'])}</b> {mark}" for r in chosen]
         if chosen:
-            section = [f"<b>{label}</b>"]
-            if statuses == {"done"}:
-                section.extend(f"\u200f{i}. <b>{html.escape(r['display_name'])}</b> {mark[r['status']]}" for i, r in enumerate(chosen, 1))
-                parts.extend(["", *section])
-            else:
-                section.extend(f"\u200f{i}. {html.escape(r['display_name'])} {mark[r['status']]}" for i, r in enumerate(chosen, 1))
-                parts.extend(["", *section])
-    completed = sum(r["status"] == "done" for r in rows)
-    absent = sum(r["status"] == "absent" for r in rows)
-    excused = sum(r["status"] == "excused" for r in rows)
-    cancelled = sum(r["status"] == "cancelled" for r in rows)
-    unresolved = sum(r["status"] in {"waiting", "current"} for r in rows)
-    parts += [
-        "",
-        STAR_DIVIDER,
-        "📊 <b>ملخص الأعداد</b>",
-        f"👥 إجمالي المسجلات: <b>{len(rows)}</b>",
-        f"✅ أتممن أدوارهن: <b>{completed}</b>",
-        f"❌ غائبات عند النداء: <b>{absent}</b>",
-        f"♻️ معتذرات: <b>{excused}</b>",
-        f"↩️ ألغين أدوارهن: <b>{cancelled}</b>",
-        f"⌛ {'لم يصلهن الدور' if s['auto'] else 'أدوار غير محسومة'}: <b>{unresolved}</b>",
-    ]
+            key.append(f"\u200f{mark} {label}")
+    if names:
+        parts += ["", f"👈 <b>لائحة الطالبات ({len(names)})</b>", *(f"\u200f{i}. {n}" for i, n in enumerate(names, 1)), "", STAR_DIVIDER, *key]
+    else:
+        parts += ["", "لم تسجّل أي طالبة في هذه الحصة."]
     if preview:
         parts += ["", "راجعي البيانات، ثم اختاري <b>اعتماد التقرير</b> أو <b>العودة للجلسة</b>."]
     return "\n".join(parts)

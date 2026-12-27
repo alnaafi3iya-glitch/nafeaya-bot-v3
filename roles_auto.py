@@ -170,7 +170,7 @@ async def ask_teacher(bot, course, teacher, chat_id, thread_id, start, times):
         db.commit()
     try:
         msg = await bot.send_message(
-            chat_id, f"\u200f👩‍🏫 <b>{title}</b>\n\n\u200f🎙️ {html.escape(course)}\n\n\u200f<b>هل سيكون أخذ أدوار في هذا المجلس؟</b>",
+            chat_id, f"\u200f👩‍🏫 <b>{title}</b> 👑\n\n\u200f🎙️ {html.escape(course)}\n\n\u200f<b>هل سيكون أخذ أدوار في هذا المجلس؟</b>",
             parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup([[R.btn("✅ نعم، افتح التسجيل", f"roles:askyes:{aid}", "success")],
                                                                          [R.btn("❌ لا، ليس في هذا المجلس", f"roles:askno:{aid}")]]),
             **R.thread_kwargs(thread_id))
@@ -298,8 +298,8 @@ async def call_current(ctx, sid):
             text = (f"\u200f🌸 انتهت لائحة الأدوار.\n\u200fمن تأخرت وتريد القراءة فلتضغط «أخذ دور» خلال {minutes_ar(c['close'])}." if any_entry else
                     "\u200f🌸 بدأت الحصة، ولم تسجّل أي طالبة بعد.\n\u200f👇 من تريد القراءة فلتضغط الزر الأخضر.")
             join = [] if s["registration_closed"] else [[R.btn("✋ أخذ دور", f"roles:join:{sid}", "success")]]
-            await _send(ctx, s, text + "\n\n\u200f👩‍🏫 معلمتنا الفاضلة: إن انتهت الحصة فاضغطي الزر الأحمر.",
-                        join + [[R.btn("⏹ هل انتهت الحصة؟", f"roles:over:{sid}", "danger")]])
+            await _send(ctx, s, text + "\n\n\u200f👩‍🏫 معلمتنا الفاضلة 👑\n\u200fإن انتهت الحصة فاضغطي الزر الأحمر.",
+                        join + [[R.btn("⏹ انتهت الحصة", f"roles:over:{sid}", "danger")]])
         else:
             following = next((e for e in rows if e["id"] != cur["id"]), None)
             await R.send_sticker_event(ctx, s, "next")
@@ -346,7 +346,7 @@ async def ready_message(ctx, sid, stage=0):
         title = f'<a href="tg://user?id={ids[0]}">{title}</a>'
     head = {0: "", 1: "\u200f⏰ حان موعد الحصة.\n\n"}.get(stage, "\u200f⏰ ما زلنا ننتظر بدء الحصة.\n\n")
     msg = await ctx.bot.send_message(
-        s["chat_id"], f"{head}\u200f👩‍🏫 <b>{title}</b>\n\n\u200fحين تستعدين اضغطي هذا الزر، فينادي البوت الطالبات بالترتيب.",
+        s["chat_id"], f"{head}\u200f👩‍🏫 <b>{title}</b> 👑\n\n\u200fحين تستعدين اضغطي هذا الزر، فينادي البوت الطالبات بالترتيب.",
         parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup([[R.btn("▶️ أنا مستعدة، ابدأ النداء", f"roles:ready:{sid}", "primary")]]),
         **R.session_scope(s))
     with closing(R.db_connect()) as db:
