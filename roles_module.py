@@ -745,7 +745,7 @@ def sticker_id(db, chat_id, event):
 
 _ASSETS = Path(__file__).resolve().parent / "assets"
 BUNDLED_STICKERS = {"open": _ASSETS / "roles_open.webp",
-                    "finish": _ASSETS / "kaffarat_majlis.webp"}      # كفارة المجلس بعد التقرير
+                    "finish": _ASSETS / "kaffarat_majlis.webm"}      # كفارة المجلس بعد التقرير
 _panel_stickers = {"at": 0.0, "data": {}}
 _bundled_ids = {}          # event -> file_id بعد أول رفع (يوفّر إعادة الرفع)
 
