@@ -167,7 +167,7 @@ def init_db():
         for definition in ("auto INTEGER NOT NULL DEFAULT 0", "auto_start TEXT", "auto_cfg TEXT", "phase TEXT NOT NULL DEFAULT ''",
                            "phase_at TEXT", "nudges INTEGER NOT NULL DEFAULT 0", "called_entry INTEGER", "call_message_id INTEGER",
                            "stop_reason TEXT NOT NULL DEFAULT ''",
-                           "ready_message_id INTEGER", "ready_stage INTEGER NOT NULL DEFAULT 0"):                  # انظر roles_auto.py
+                           "ready_message_id INTEGER", "call_message_entry INTEGER", "ready_stage INTEGER NOT NULL DEFAULT 0"):                  # انظر roles_auto.py
             add_column(db, "sessions", definition)
         if legacy_sessions:
             db.execute("UPDATE sessions SET status='finished',ended_at=? WHERE status IN ('open','running','review','paused')",
@@ -394,8 +394,7 @@ async def handle_panel_command(bot, cmd):
             db.execute("DELETE FROM panel_pending WHERE session_id=?", (sid,)); db.commit()
         request_refresh(ctx, sid)
         await _auto().clear_ready(ctx, sid)
-        if s["call_message_id"]:
-            await _auto()._strip(ctx, s["chat_id"], s["call_message_id"])
+        await _auto().retire(ctx, s)
         return
     if ok:
         schedule_push(sid)
