@@ -1505,8 +1505,13 @@ async def roles_auto_open(bot, lesson: dict, dest: int) -> None:
         import roles_module
         chat_id, thread_id = split_route(dest)
         await asyncio.sleep(1)
+        h, m = parse_lesson_time(lesson)
+        now = datetime.now(TZ)
+        start = (now + timedelta(minutes=minutes_until_lesson(lesson, now), seconds=30)).replace(second=0, microsecond=0)
+        t_sa, t_eg, t_ma = format_times(h, m)
         ok, why = await roles_module.auto_open_session(
-            bot, lesson.get("الدورة", "").strip(), lesson.get("المعلمة", "").strip(), chat_id, thread_id or 0)
+            bot, lesson.get("الدورة", "").strip(), lesson.get("المعلمة", "").strip(), chat_id, thread_id or 0,
+            start=start, times=f"{RLM}🇸🇦 مكة: {t_sa}\n{RLM}🇪🇬 مصر: {t_eg}\n{RLM}🇲🇦 المغرب: {t_ma}")
         print(f"{'🎙️ فُتحت جلسة الأدوار' if ok else 'ℹ️ لم تُفتح جلسة الأدوار'} → {fmt_dest(dest)} | {lesson.get('الدورة', '').strip()}"
               + ("" if ok else f" ({why})"))
     except Exception as exc:
