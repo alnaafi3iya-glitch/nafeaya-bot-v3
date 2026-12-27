@@ -141,6 +141,17 @@ def init_db():
           session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
           entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
           status TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS asks(                     -- «هل سيكون أخذ أدوار في هذا المجلس؟» بانتظار جواب المعلمة
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          chat_id INTEGER NOT NULL,
+          thread_id INTEGER NOT NULL DEFAULT 0,
+          course TEXT NOT NULL,
+          teacher TEXT NOT NULL DEFAULT '',
+          start_at TEXT,
+          times TEXT NOT NULL DEFAULT '',
+          message_id INTEGER,
+          created_at TEXT NOT NULL,
+          state TEXT NOT NULL DEFAULT 'pending');
         CREATE TABLE IF NOT EXISTS auto_votes(               -- بلاغات «المعلمة غير متصلة» في الدور الجاري
           session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
           user_id INTEGER NOT NULL,
@@ -872,6 +883,29 @@ async def add_command(update, context):
         await announce_current(context, sid)
 
 
+def _fetch_course_teacher(course):
+    """معلمة الحصة كما في اللوحة: الوحيدة لها، أو الوحيدة اليوم إن تعددن. فارغ إن لم تُعرف بيقين."""
+    r = requests.get(f"{PANEL_URL}/api/lessons.json", headers={"Authorization": f"Bearer {PANEL_API_KEY}"}, timeout=8)
+    r.raise_for_status()
+    rows = [x for x in r.json().get("lessons", []) if _norm_course(x.get("الدورة")) == _norm_course(course)]
+    today = ("الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت", "الأحد")[datetime.now(TZ).weekday()]
+    for group in (rows, [x for x in rows if x.get("اليوم") == today]):
+        names = {_norm_course(x.get("المعلمة")) for x in group} - {""}
+        if len(names) == 1:
+            return names.pop()
+    return ""
+
+
+async def course_teacher(course):
+    if not panel_enabled():
+        return ""
+    try:
+        return await asyncio.to_thread(_fetch_course_teacher, course)
+    except Exception as exc:
+        log.warning("تعذرت معرفة معلمة الحصة من اللوحة: %s", exc)
+        return ""
+
+
 async def open_command(update, context):
     if update.effective_chat.type == "private":
         await update.effective_message.reply_text("افتحي الجلسة من داخل المجموعة أو الموضوع."); return
@@ -908,7 +942,11 @@ async def open_command(update, context):
         return
     with closing(db_connect()) as db:
         setting = topic_setting(db, chat_id, thread_id)
-        title = typed_title or (setting["title"] if setting else "") or update.effective_chat.title or "الحصة"
+    title = typed_title or (setting["title"] if setting else "") or update.effective_chat.title or "الحصة"
+    teacher = await course_teacher(title) or update.effective_user.full_name      # لا تُعرف المعلمة: اسم من فتحت الجلسة
+    with closing(db_connect()) as db:
+        if active_session(db, chat_id, thread_id):                                # أمران متزامنان: جلسة واحدة
+            return
         capacity = setting["capacity"] if setting else DEFAULT_CAPACITY
         db.execute("""INSERT INTO topic_settings(chat_id,thread_id,title,capacity) VALUES(?,?,?,?)
                       ON CONFLICT(chat_id,thread_id) DO UPDATE SET
@@ -917,7 +955,7 @@ async def open_command(update, context):
         cur = db.execute("""INSERT INTO sessions(session_key,chat_id,thread_id,course,teacher,starts_at,status,
                           capacity,waitlist_open,opened_by,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
                          (unique_key(chat_id, thread_id), chat_id, thread_id, title,
-                          update.effective_user.full_name, now_iso(), "open", capacity, 1,
+                          teacher, now_iso(), "open", capacity, 1,
                           update.effective_user.id, now_iso()))
         sid = cur.lastrowid
         _auto().mark(db, sid, title)
@@ -1257,6 +1295,8 @@ async def _callback_impl(update, context):
         sid, arg = int(raw_sid), (extra[0] if extra else "")
     except Exception:
         raise _Early("زر غير صالح.")
+    if action in {"askyes", "askno"}:
+        await _auto().ask_answer(update, context, sid, action == "askyes"); return
     if action in _auto().STUDENT_ACTIONS:
         await _auto().student_action(update, context, action, sid, arg); return
     if action == "adopt":
@@ -1389,11 +1429,11 @@ async def _callback_impl(update, context):
 def report_text(db, sid, preview=False):
     s = db.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
     rows = db.execute("SELECT * FROM entries WHERE session_id=? ORDER BY registered_at,id", (sid,)).fetchall()
-    groups = [({"done"}, "✅ أتممن أدوارهن"),
-              ({"absent"}, "❌ غائبات عند النداء"),
-              ({"excused"}, "♻️ معتذرات"),
-              ({"cancelled"}, "↩️ ألغين أدوارهن"),
-              ({"waiting", "current"}, "⌛ لم يصلهن الدور" if s["auto"] else "⌛ لم تُحسم أدوارهن")]
+    groups = [({"done"}, "👈 أتممن أدوارهن"),
+              ({"absent"}, "👈 غائبات عند النداء"),
+              ({"excused"}, "👈 معتذرات"),
+              ({"cancelled"}, "👈 ألغين أدوارهن"),
+              ({"waiting", "current"}, "👈 لم يصلهن الدور" if s["auto"] else "👈 لم تُحسم أدوارهن")]
     mark = {"done": "✅", "absent": "❌", "excused": "♻️", "cancelled": "↩️", "waiting": "⌛", "current": "⌛"}
     started = datetime.fromisoformat(s["created_at"]).astimezone(TZ)
     heading = "🔎 <b>معاينة تقرير الحصة</b>" if preview else "📋 <b>التقرير النهائي للحصة</b>"
@@ -1404,7 +1444,7 @@ def report_text(db, sid, preview=False):
         FLORAL_DIVIDER,
         "",
         f"🎙️ الحصة: <b>{html.escape(s['course'])}</b>",
-        f"👩‍🏫 إدارة الجلسة: <b>{html.escape(s['teacher'] or '—')}</b>",
+        f"👩‍🏫 المعلمة: <b>{html.escape('، '.join(p.strip() for p in (s['teacher'] or '—').split('👑')))}</b>",
         f"📅 التاريخ: <b>{started.strftime('%d/%m/%Y')}</b>",
         f"🕰 وقت الفتح: <b>{started.strftime('%H:%M')}</b>",
     ]
@@ -1415,10 +1455,10 @@ def report_text(db, sid, preview=False):
         if chosen:
             section = [f"<b>{label}</b>"]
             if statuses == {"done"}:
-                section.extend(f"{i}. {mark[r['status']]} <b>{html.escape(r['display_name'])}</b>" for i, r in enumerate(chosen, 1))
+                section.extend(f"\u200f{i}. <b>{html.escape(r['display_name'])}</b> {mark[r['status']]}" for i, r in enumerate(chosen, 1))
                 parts.extend(["", *section])
             else:
-                section.extend(f"{i}. {mark[r['status']]} {html.escape(r['display_name'])}" for i, r in enumerate(chosen, 1))
+                section.extend(f"\u200f{i}. {html.escape(r['display_name'])} {mark[r['status']]}" for i, r in enumerate(chosen, 1))
                 parts.extend(["", *section])
     completed = sum(r["status"] == "done" for r in rows)
     absent = sum(r["status"] == "absent" for r in rows)
@@ -1519,7 +1559,7 @@ def decide_auto_reason(data, course, chat_id, thread_id):
         return False, "تعذر جلب إعدادات الأدوار من اللوحة"
     if "auto_courses" not in data:
         return False, "اللوحة لا ترسل قائمة الفتح التلقائي (انشري اللوحة 2.31.0 أو أحدث)"
-    listed = [_norm_course(c) for c in (data.get("auto_courses") or [])]
+    listed = [_norm_course(c) for c in [*(data.get("auto_courses") or []), *(data.get("ask_courses") or [])]]
     if _norm_course(course) not in listed:
         return False, f"الحصة «{_norm_course(course)}» ليست في قائمة الفتح التلقائي بعد الحفظ (المفعّلة: {'، '.join(listed) or 'لا شيء'})"
     topics, groups = data.get("topics") or {}, data.get("groups") or {}
@@ -1549,6 +1589,13 @@ async def auto_open_session(bot, course, teacher, chat_id, thread_id=0, start=No
     allowed, why = await auto_enabled_here(course, chat_id, thread_id)
     if not allowed:
         return False, why
+    if _norm_course(course) in [_norm_course(c) for c in ((_settings_cache["data"] or {}).get("ask_courses") or [])]:
+        return await _auto().ask_teacher(bot, course, teacher, chat_id, thread_id, start, times)
+    return await open_session(bot, course, teacher, chat_id, thread_id, start, times)
+
+
+async def open_session(bot, course, teacher, chat_id, thread_id=0, start=None, times=""):
+    """يفتح التسجيل في الوجهة بعد أن تقرر فتحه: تلقائيًا، أو بموافقة المعلمة."""
     title = (course or "").strip() or "الحصة"
     with closing(db_connect()) as db:
         if active_session(db, chat_id, thread_id):

@@ -25,6 +25,7 @@ ANSWER_WAIT = 3             # سُئل «هل انتهت قراءتها؟» ول
 STILL_MORE = 5              # أُجيب «ما زالت تقرأ»: يُعاد السؤال بعد هذه المدة
 REMIND_AGAIN = 15          # تذكير ثانٍ للمعلمة إن مرّ هذا الوقت على الموعد ولم تبدأ
 CLOSE_LATE = 60             # لم تبدأ المعلمة بعد هذه المدة من الموعد: تُغلق اللائحة بلا تقرير ولا غياب
+ASK_EXPIRES = 120           # سؤال «هل سيكون أخذ أدوار؟» بلا جواب: يُحذف بعد هذه المدة من بداية المجلس
 CLOSE_MANUAL = 180          # والمثل لجلسة فُتحت بـ /roles_open ولا موعد لها
 TICK = 5.0
 STUDENT_ACTIONS = {"ready", "here", "fin", "still", "gone", "back", "over", "leave"}
@@ -164,6 +165,88 @@ def _gone_btn(sid):
     return [R.btn("⛔ توقفت الحصة", f"roles:gone:{sid}")]          # الزر الوحيد للمشكلات: انقطاع النت أو إنهاء المعلمة للحصة
 
 
+# ───────────── مجالس تحتاج أدوارًا وأخرى لا ─────────────
+async def ask_teacher(bot, course, teacher, chat_id, thread_id, start, times):
+    """بعد تذكير نصف الساعة: سؤال المعلمة بدل الفتح مباشرة. سؤال واحد لكل وجهة، والأحدث يحل محل ما قبله."""
+    ctx = R._BotCtx(bot)
+    with closing(R.db_connect()) as db:
+        if R.active_session(db, chat_id, thread_id):
+            return False, "توجد جلسة مفتوحة بالفعل في هذه الوجهة"
+        old = db.execute("SELECT * FROM asks WHERE chat_id=? AND thread_id=? AND state='pending'", (chat_id, thread_id)).fetchall()
+    await load_teachers()
+    ids = teacher_ids({"teacher": teacher})
+    title = "معلمتنا الفاضلة"
+    if ids:
+        title = f'<a href="tg://user?id={ids[0]}">{title}</a>'
+    with closing(R.db_connect()) as db:
+        aid = db.execute("INSERT INTO asks(chat_id,thread_id,course,teacher,start_at,times,created_at) VALUES(?,?,?,?,?,?,?)",
+                         (chat_id, thread_id, course, teacher or "", start.isoformat() if start else None, times, R.now_iso())).lastrowid
+        db.commit()
+    try:
+        msg = await bot.send_message(
+            chat_id, f"\u200f👩‍🏫 <b>{title}</b>\n\n\u200f🎙️ {html.escape(course)}\n\n\u200f<b>هل سيكون أخذ أدوار في هذا المجلس؟</b>",
+            parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup([[R.btn("✅ نعم، افتح التسجيل", f"roles:askyes:{aid}", "success")],
+                                                                         [R.btn("❌ لا، ليس في هذا المجلس", f"roles:askno:{aid}")]]),
+            **R.thread_kwargs(thread_id))
+    except Exception:
+        _ask_state(aid, "failed")
+        raise
+    with closing(R.db_connect()) as db:
+        db.execute("UPDATE asks SET message_id=? WHERE id=?", (msg.message_id, aid)); db.commit()
+    for a in old:
+        await _drop_ask(ctx, a, "replaced")
+    return True, "سُئلت المعلمة"
+
+
+def _ask_state(aid, state, was="pending"):
+    """ينقل حالة السؤال مرة واحدة؛ True لمن سبق، فلا تفتح ضغطتان جلستين."""
+    with closing(R.db_connect()) as db:
+        n = db.execute("UPDATE asks SET state=? WHERE id=? AND state=?", (state, aid, was)).rowcount
+        db.commit()
+    return bool(n)
+
+
+async def _drop_ask(ctx, a, state):
+    if _ask_state(a["id"], state) and a["message_id"]:
+        await _delete(ctx, a["chat_id"], a["message_id"])
+
+
+async def ask_answer(update, context, aid, yes):
+    q = update.callback_query
+    uid, chat = q.from_user.id, q.message.chat.id
+    with closing(R.db_connect()) as db:
+        a = db.execute("SELECT * FROM asks WHERE id=?", (aid,)).fetchone()
+        staff = bool(a) and R.is_topic_staff(db, a["chat_id"], a["thread_id"], uid)
+    if not a or a["chat_id"] != chat or a["state"] != "pending":
+        raise R._Early("سبق الجواب عن هذا السؤال.")
+    await load_teachers()
+    if not (staff or uid in teacher_ids(a) or await R.is_chat_admin(context.bot, chat, uid)):
+        raise R._Early("هذا السؤال للمعلمة فقط. إن كان في المجلس أدوار فسيظهر لكِ زر «أخذ دور».")
+    if not _ask_state(aid, "yes" if yes else "no"):
+        raise R._Early("سبق الجواب عن هذا السؤال.")
+    await R.safe_answer(q, "يُفتح التسجيل الآن." if yes else "حسنًا، لا أدوار في هذا المجلس.")
+    if yes:
+        start = datetime.fromisoformat(a["start_at"]) if a["start_at"] else None
+        if start and start <= datetime.now(R.TZ):
+            start = None                                # بدأ المجلس: لا مُهل محسوبة من موعد مضى
+        try:
+            await R.open_session(context.bot, a["course"], a["teacher"], a["chat_id"], a["thread_id"], start, a["times"] if start else "")
+        except TelegramError:
+            _ask_state(aid, "pending", "yes")           # لم يُفتح شيء: يبقى السؤال لتعيد الضغط
+            R.log.exception("تعذر فتح التسجيل بعد موافقة المعلمة")
+            return
+    if a["message_id"]:
+        await _delete(context, a["chat_id"], a["message_id"])
+
+
+async def expire_asks(ctx, now):
+    with closing(R.db_connect()) as db:
+        rows = db.execute("SELECT * FROM asks WHERE state='pending'").fetchall()
+    for a in rows:
+        if (now - datetime.fromisoformat(a["start_at"] or a["created_at"])).total_seconds() / 60 >= ASK_EXPIRES:
+            await _drop_ask(ctx, a, "expired")
+
+
 # ───────────── الرسائل المتغيرة ─────────────
 def _session(db, sid):
     return db.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
@@ -180,25 +263,15 @@ async def _send(ctx, s, text, rows=None):
 
 
 async def retire(ctx, s):
-    """النداء المنتهي يصير سطرًا واحدًا يذكر نتيجته، وما لا نتيجة له يُحذف؛ فلا تبقى «اضغطي الزر» بلا زر.
-    s: صف الجلسة كما كان قبل الرسالة الجديدة."""
-    if not s["call_message_id"]:
-        return
-    with closing(R.db_connect()) as db:
-        e = db.execute("SELECT * FROM entries WHERE id=?", (s["call_message_entry"],)).fetchone()
-        ended = _session(db, s["id"])["status"] == "finished"
-    line = {"done": "✅ أتمّت {} دورها", "absent": "⏭ لم تجب {} النداء", "excused": "♻️ اعتذرت {}",
-            "waiting": "" if ended else "⏳ لم تجب {}، وسنناديها مرة أخرى"}.get(e["status"], "") if e else ""
-    if e and e["status"] == "waiting" and not e["misses"]:
-        line = ""                                   # أُخّرت أو أُعيد دورها بيد المعلمة، لا لأنها لم تجب
-    if not line:
+    """النداء المنتهي يُحذف: نتيجته في اللائحة ثم في التقرير. s: صف الجلسة كما كان قبل الرسالة الجديدة."""
+    if s["call_message_id"]:
         await _delete(ctx, s["chat_id"], s["call_message_id"])
-        return
-    try:
-        await R.edit_message_safe(ctx.bot, chat_id=s["chat_id"], message_id=s["call_message_id"], parse_mode=ParseMode.HTML,
-                                  text="\u200f" + line.format(f"<b>{_who(e, False)}</b>"), reply_markup=None)
-    except TelegramError:
-        await _strip(ctx, s["chat_id"], s["call_message_id"])
+
+
+def _missed_line(db, s, cur):
+    """من لم تجب النداء السابق: يُذكر ذلك في النداء التالي كي تعلم أنها ستُنادى ثانية."""
+    e = db.execute("SELECT * FROM entries WHERE id=? AND status='waiting' AND misses>0", (s["call_message_entry"],)).fetchone()
+    return f"\n\n\u200f⏳ لم تجب {_who(e, False)}، وسنناديها مرة أخرى." if e and cur and e["id"] != cur["id"] else ""
 
 
 async def _strip(ctx, chat_id, message_id):
@@ -232,21 +305,24 @@ async def call_current(ctx, sid):
         rows = active_rows(db, sid)
         any_entry = db.execute("SELECT 1 FROM entries WHERE session_id=?", (sid,)).fetchone()
         s = _session(db, sid)
+        missed = _missed_line(db, s, cur)
     c = cfg(s)
     try:
         if not cur:
             text = (f"\u200f🌸 انتهت لائحة الأدوار.\n\u200fمن تأخرت وتريد القراءة فلتضغط «أخذ دور» خلال {minutes_ar(c['close'])}." if any_entry else
                     "\u200f🌸 بدأت الحصة، ولم تسجّل أي طالبة بعد.\n\u200f👇 من تريد القراءة فلتضغط الزر الأخضر.")
-            await _send(ctx, s, text, None if s["registration_closed"] else [[R.btn("✋ أخذ دور", f"roles:join:{sid}", "success")]])
+            join = [] if s["registration_closed"] else [[R.btn("✋ أخذ دور", f"roles:join:{sid}", "success")]]
+            await _send(ctx, s, text + "\n\n\u200f👩‍🏫 معلمتنا الفاضلة: إن انتهت الحصة فاضغطي الزر الأحمر.",
+                        join + [[R.btn("⏹ هل انتهت الحصة؟", f"roles:over:{sid}", "danger")]])
         else:
             following = next((e for e in rows if e["id"] != cur["id"]), None)
             await R.send_sticker_event(ctx, s, "next")
             if manual:
-                await _send(ctx, s, _reading_text(cur, following), _reading_rows(sid, cur))
+                await _send(ctx, s, _reading_text(cur, following) + missed, _reading_rows(sid, cur))
             else:
                 second = "\n\u200f(النداء الثاني والأخير)" if cur["misses"] else ""
                 await _send(ctx, s, f"\u200f🔔 <b>حان دورك</b>{second}\n\n\u200f🌹 <b>{_who(cur)}</b> 🌹\n\n\u200f👇 اضغطي الزر الأخضر الآن.\n"
-                            f"\u200fننتظرك {minutes_ar(c['present'])}." + _next_line(following),
+                            f"\u200fننتظرك {minutes_ar(c['present'])}." + _next_line(following) + missed,
                             [[R.btn("✅ أنا حاضرة", f"roles:here:{sid}:{cur['user_id']}", "success")], _gone_btn(sid)])
     except Forbidden:
         R.log.error("مُنع البوت من الإرسال؛ أُغلقت الجلسة %s", sid)
@@ -399,6 +475,10 @@ async def student_action(update, context, action, sid, arg):
                 then, answer = "pause", "توقفت الحصة مؤقتًا، ودورك محفوظ."
             else:
                 answer = "وصلت ملاحظتك. إن ضغطت طالبة أخرى الزر نفسه توقفت الحصة مؤقتًا."
+        elif action == "over" and s["status"] == "running" and s["phase"] == "idle" and not cur:
+            if not manager:                              # لا حاجة إلى بديل عنها: يغلقها البوت وحده بعد دقائق
+                raise R._Early("هذا الزر للمعلمة فقط. لأخذ دور اضغطي الزر الأخضر «أخذ دور».")
+            then, answer = "end", "انتهت الحصة، بارك الله فيكِ."
         elif action == "over":
             if s["status"] != "paused":
                 raise R._Early("الحصة مستمرة.")
@@ -452,6 +532,8 @@ async def student_action(update, context, action, sid, arg):
             await pause_notice(context, sid)
         elif then == "over":
             await finish(context, sid, "teacher" if manager else "cut")
+        elif then == "end":                              # اكتملت اللائحة: نهاية عادية لا قطع للحصة
+            await finish(context, sid)
     except TelegramError:
         R.log.exception("تعذر إرسال رسالة الأدوار؛ يعيدها المؤقت")
 
@@ -515,6 +597,7 @@ async def tick_session(ctx, sid, now):
 
 async def tick(ctx, now=None):
     now = now or datetime.now(R.TZ)
+    await expire_asks(ctx, now)
     with closing(R.db_connect()) as db:
         ids = [r[0] for r in db.execute("SELECT id FROM sessions WHERE auto=1 AND status IN ('open','running','paused')")]
     for sid in ids:
