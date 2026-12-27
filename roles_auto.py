@@ -24,7 +24,8 @@ EMPTY_CLOSE = 30            # حصة بدأت ولم تسجّل فيها أي ط
 MAX_NUDGES = 3              # تذكيرات بلا جواب قبل إنهاء الجلسة
 LATE_START = 60             # بوت عاد بعد الموعد بأكثر من هذا: لا ينادي أحدًا متأخرًا
 TICK = 5.0
-STUDENT_ACTIONS = {"here", "fin", "still", "gone", "back", "leave"}
+MANUAL_START = 5            # جلسة فُتحت بـ /roles_open: تبدأ وحدها بعد هذه الدقائق
+STUDENT_ACTIONS = {"here", "fin", "still", "gone", "back", "over", "leave"}
 END_NOTE = {"teacher": "أنهت المعلمة الحصة.", "cut": "توقفت الحصة ولم تُستأنف، فأُغلقت اللائحة.",
             "silent": "لم يصل جواب على تذكيرات البوت، فأُغلقت اللائحة."}
 
@@ -49,8 +50,11 @@ def mark(db, sid, course, start=None, times=""):
     cfg = config_for(course)
     if not cfg:
         return False
-    stamp = start.isoformat() if start else None
-    if start and db.execute("SELECT 1 FROM sessions WHERE auto=1 AND course=? AND auto_start=? AND id<>?", (course, stamp, sid)).fetchone():
+    if start is None:                    # فتح يدوي: لا موعد معروف، ولا يُنتظر ضغط أحد
+        start = datetime.now(R.TZ) + timedelta(minutes=MANUAL_START)
+        times = f"\u200f🇸🇦 الساعة {start:%H:%M} بتوقيت مكة"
+    stamp = start.isoformat()
+    if db.execute("SELECT 1 FROM sessions WHERE auto=1 AND course=? AND auto_start=? AND id<>?", (course, stamp, sid)).fetchone():
         return False
     db.execute("UPDATE sessions SET auto=1,auto_start=?,auto_cfg=? WHERE id=?",
                (stamp, json.dumps({**cfg, "times": times}, ensure_ascii=False), sid))
@@ -113,8 +117,7 @@ def student_text(db, s):
                   "\u200f4️⃣ بعد القراءة اضغطي «أنهيت دوري»."]
     lines += ["", f"\u200f📋 <b>المسجّلات ({len(rows)}):</b>" if rows else "\u200f📋 لم تسجّل أي طالبة بعد."]
     lines += [f"\u200f{i}. {html.escape(e['display_name'])}" + (" 🔔" if e["status"] == "current" else "") for i, e in enumerate(rows, 1)]
-    state = {"open": ("تبدأ الأدوار مع بداية الحصة." + (f"\n{c['times']}" if c.get("times") else "")) if s["auto_start"]
-             else "تبدأ الأدوار حين تبدؤها المعلمة.",
+    state = {"open": "يبدأ البوت النداء في هذا الوقت:" + f"\n{c.get('times', '')}",
              "running": "الأدوار جارية.", "paused": "توقفت الحصة قليلًا، انتظرن.", "finished": "انتهت الحصة، بارك الله فيكنّ."}
     if s["registration_closed"] and s["status"] in ("open", "running"):
         lines += ["", "\u200f🔒 أُغلق التسجيل."]
@@ -129,44 +132,13 @@ def student_keyboard(s):
     return InlineKeyboardMarkup(rows + [[R.btn("❌ إلغاء دوري", f"roles:leave:{s['id']}", "danger")]])
 
 
-def manager_text(db, s):
-    cur = R.current_entry(db, s["id"])
-    state = {"open": "التسجيل مفتوح" + ("، وتبدأ الأدوار وحدها في موعد الحصة" if s["auto_start"] else "، اضغطي «ابدئي الآن» عند بدء الحصة"),
-             "running": "الأدوار جارية", "paused": "متوقفة مؤقتًا", "finished": "انتهت"}.get(s["status"], s["status"])
-    return "\n".join([*R.SCHOOL_HEADER, "\u200f👩‍🏫 <b>خاص بالمعلمة</b>", R.FLORAL_DIVIDER,
-                      f"\u200f🤖 البوت ينادي الطالبات في <b>{html.escape(s['course'])}</b>، فلا يلزمك ضغط شيء.",
-                      "\u200fاستعملي هذه الأزرار عند الحاجة فقط.", "",
-                      f"\u200f🔔 الحالة: <b>{state}</b>",
-                      f"\u200f🎙️ الدور الحالي: <b>{html.escape(cur['display_name']) if cur else '—'}</b>"])
-
-
-def manager_keyboard(s, undo=None):
-    sid = s["id"]
-    stop = [R.btn("⏹ إنهاء الحصة الآن", f"roles:stopask:{sid}", "danger")]
-    if s["status"] == "open":
-        return InlineKeyboardMarkup([[R.btn("▶️ ابدئي الآن", f"roles:start:{sid}", "primary")], stop])
-    if s["status"] == "paused":
-        return InlineKeyboardMarkup([[R.btn("▶️ متابعة الحصة", f"roles:resume:{sid}", "success")], stop])
-    if s["status"] != "running":
-        return None
-    rows = [[R.btn("✅ اكتمل الدور", f"roles:done:{sid}", "success"), R.btn("⏭ غائبة", f"roles:absent:{sid}")]]
-    if undo:
-        rows.append([R.btn(f"↩️ تراجع: {undo['display_name'][:24]} ({R.UNDO_AR[undo['status']]})", f"roles:undo:{sid}:{undo['user_id']}")])
-    return InlineKeyboardMarkup(rows + [[R.btn("📶 توقف مؤقت (مشكلة في النت)", f"roles:hold:{sid}", "primary")], stop])
-
-
-def confirm_stop_keyboard(sid):
-    return InlineKeyboardMarkup([[R.btn("⏹ نعم، أنهي الحصة وانشري التقرير", f"roles:stop:{sid}", "danger")],
-                                 [R.btn("↩️ لا، رجوع", f"roles:stopno:{sid}")]])
-
-
 def _who(e, mention=True):
     name = html.escape(e["display_name"])
     return f'<a href="tg://user?id={int(e["user_id"])}">{name}</a>' if mention and int(e["user_id"]) > 0 else name
 
 
 def _gone_btn(sid):
-    return [R.btn("📶 المعلمة غير متصلة", f"roles:gone:{sid}")]
+    return [R.btn("⛔ توقفت الحصة", f"roles:gone:{sid}")]          # الزر الوحيد للمشكلات: انقطاع النت أو إنهاء المعلمة للحصة
 
 
 # ───────────── الرسائل المتغيرة ─────────────
@@ -260,8 +232,8 @@ async def pause_notice(ctx, sid):
         s = _session(db, sid)
     if s["status"] == "paused":
         await _send(ctx, s, f"\u200f📶 <b>توقفت الحصة قليلًا.</b>\n\u200fانتظرن من فضلكنّ، فأدواركنّ محفوظة.\n\n"
-                    f"\u200fإن لم تعد المعلمة خلال {minutes_ar(cfg(s)['pause'])} تنتهي الحصة.\n\u200f👇 حين تعود اضغطن هذا الزر.",
-                    [[R.btn("▶️ عادت المعلمة", f"roles:back:{sid}", "success")]])
+                    f"\u200fإن لم تُستأنف الحصة خلال {minutes_ar(cfg(s)['pause'])} أنهاها البوت ونشر التقرير.",
+                    [[R.btn("▶️ عادت الحصة", f"roles:back:{sid}", "success")], [R.btn("⏹ انتهت الحصة", f"roles:over:{sid}", "danger")]])
 
 
 async def after_finish(ctx, sid):
@@ -291,6 +263,15 @@ async def finish(ctx, sid, reason=""):
 
 
 # ───────────── أزرار الطالبات ─────────────
+def _vote(db, sid, uid):
+    """يسجّل بلاغ طالبة، ويعيد True إن اتفقت عليه طالبتان (أو الوحيدة المسجّلة)؛ فلا تكفي ضغطة خاطئة."""
+    db.execute("INSERT OR IGNORE INTO auto_votes(session_id,user_id) VALUES(?,?)", (sid, uid))
+    votes = db.execute("SELECT COUNT(*) FROM auto_votes WHERE session_id=?", (sid,)).fetchone()[0]
+    size = db.execute("SELECT COUNT(*) FROM entries WHERE session_id=? AND user_id>0 AND status IN ('waiting','current','done')",
+                      (sid,)).fetchone()[0]
+    return votes >= min(2, size)
+
+
 async def student_action(update, context, action, sid, arg):
     q = update.callback_query
     uid = q.from_user.id
@@ -317,17 +298,23 @@ async def student_action(update, context, action, sid, arg):
             answer = "أُلغي دورك. إن غيّرتِ رأيك فاضغطي «أخذ دور» من جديد."
         elif action == "gone":
             if s["status"] != "running":
-                raise R._Early("الحصة متوقفة بالفعل، انتظري عودة المعلمة.")
+                raise R._Early("الحصة متوقفة بالفعل، انتظري قليلًا.")
             if not known:
                 raise R._Early("هذا الزر للمسجّلات في الأدوار.")
-            db.execute("INSERT OR IGNORE INTO auto_votes(session_id,user_id) VALUES(?,?)", (sid, uid))
-            votes = db.execute("SELECT COUNT(*) FROM auto_votes WHERE session_id=?", (sid,)).fetchone()[0]
-            size = db.execute("SELECT COUNT(*) FROM entries WHERE session_id=? AND user_id>0 AND status IN ('waiting','current','done')", (sid,)).fetchone()[0]
-            if manager or votes >= min(2, size):
+            if manager or _vote(db, sid, uid):
                 R.apply_manager_action(db, s, "hold")
                 then, answer = "pause", "توقفت الحصة مؤقتًا، ودورك محفوظ."
             else:
                 answer = "وصلت ملاحظتك. إن ضغطت طالبة أخرى الزر نفسه توقفت الحصة مؤقتًا."
+        elif action == "over":
+            if s["status"] != "paused":
+                raise R._Early("الحصة مستمرة.")
+            if not known:
+                raise R._Early("هذا الزر للمسجّلات في الأدوار.")
+            if manager or _vote(db, sid, uid):
+                then, answer = "over", "انتهت الحصة، بارك الله فيكنّ."
+            else:
+                answer = "وصلت ملاحظتك. إن ضغطت طالبة أخرى الزر نفسه انتهت الحصة ونُشر التقرير."
         elif action == "back":
             if s["status"] != "paused":
                 raise R._Early("الحصة مستمرة.")
@@ -337,7 +324,7 @@ async def student_action(update, context, action, sid, arg):
             then, answer = "call", "تستمر الحصة الآن."
         else:                                            # here | fin | still: تخص صاحبة الدور
             if s["status"] == "paused":
-                raise R._Early("الحصة متوقفة مؤقتًا، انتظري عودة المعلمة.")
+                raise R._Early("الحصة متوقفة مؤقتًا، انتظري قليلًا.")
             if not cur or str(cur["user_id"]) != arg or cur["id"] != s["called_entry"]:
                 place = place_of(db, sid, uid)
                 raise R._Early(f"هذا الزر لدور مضى. ترتيبك الآن: {place}، وسنناديك باسمك." if place else "هذا الزر لدور مضى.")
@@ -366,6 +353,8 @@ async def student_action(update, context, action, sid, arg):
         await call_current(context, sid)
     elif then == "pause":
         await pause_notice(context, sid)
+    elif then == "over":
+        await finish(context, sid, "teacher" if manager else "cut")
 
 
 # ───────────── المؤقت ─────────────

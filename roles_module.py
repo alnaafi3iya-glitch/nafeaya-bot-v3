@@ -609,8 +609,6 @@ def student_text(db, sid):
 
 def manager_text(db, sid):
     s = db.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
-    if s["auto"]:
-        return _auto().manager_text(db, s)
     current = db.execute(
         "SELECT * FROM entries WHERE session_id=? AND status='current' ORDER BY position LIMIT 1", (sid,)
     ).fetchone()
@@ -662,14 +660,6 @@ class _Early(Exception):
     """رد مبكر للمستخدمة؛ يُرسل بعد إغلاق قاعدة البيانات لا أثناء حجزها."""
 
 
-class _Refresh(Exception):
-    """رجوع عن تأكيد الإنهاء: تُعاد أزرار المعلمة."""
-
-
-class _Confirm(Exception):
-    """طلب تأكيد إنهاء الحصة."""
-
-
 async def refresh(context, sid):
     lock = _REFRESH_LOCKS.setdefault(sid, asyncio.Lock())
     async with lock:                                       # تُقرأ الحالة داخل القفل فلا تسبق لقطة قديمة لقطة أحدث
@@ -713,11 +703,11 @@ async def _refresh_now(context, sid):
         if not s:
             return
         student = student_text(db, sid)
-        manager = manager_text(db, sid)
+        manager = manager_text(db, sid) if s["management_message_id"] else ""
         sk = student_keyboard(sid, s["status"], bool(s["waitlist_open"]), bool(s["registration_closed"]))
         mk = manager_keyboard(sid, s["status"], bool(s["waitlist_open"]), bool(s["registration_closed"]), undo_target(db, sid))
         if s["auto"]:
-            sk, mk = _auto().student_keyboard(s), _auto().manager_keyboard(s, undo_target(db, sid))
+            sk = _auto().student_keyboard(s)          # لا رسالة للمعلمة: البوت يدير الجلسة
     common = dict(chat_id=s["chat_id"], parse_mode=ParseMode.HTML)
     if s["message_id"]:
         await edit_message_safe(context.bot, message_id=s["message_id"], text=student, reply_markup=sk, **common)
@@ -894,8 +884,11 @@ async def open_command(update, context):
     if sid_existing:
         # جلسة قائمة لكن رسائلها قد لا تكون ظاهرة (حُذفت أو لم تُرسل): تُعاد نشرها بدل الرفض
         try:
+            managed = await hand_to_bot(context.bot, sid_existing)
             await repost_session_messages(context.bot, sid_existing, chat_id, thread_id)
-            await update.effective_message.reply_text("توجد جلسة مفتوحة بالفعل؛ أُعيد نشر لوحتها في هذا الموضوع.")
+            await update.effective_message.reply_text(
+                "توجد جلسة مفتوحة بالفعل؛ أُعيد نشر لوحتها في هذا الموضوع.\n" +
+                ("🤖 يديرها البوت." if managed else "تديرها المعلمة. ليديرها البوت حدّديها في اللوحة: تشغيل أخذ الأدوار ← البوت يدير الأدوار بنفسه."))
         except Exception:
             log.exception("تعذر إعادة نشر لوحة الجلسة")
             await update.effective_message.reply_text("توجد جلسة مفتوحة، وتعذر إعادة نشر لوحتها. تحققي من صلاحيات البوت في الموضوع.")
@@ -924,7 +917,7 @@ async def open_command(update, context):
     try:
         student = await context.bot.send_message(chat_id, "جاري فتح الأدوار…", **thread_kwargs(thread_id))
         manager = (await context.bot.send_message(chat_id, "جاري إعداد لوحة الإدارة…", **thread_kwargs(thread_id))
-                   if MANAGER_IN_GROUP else None)
+                   if manager_message_wanted(sid) else None)
         with closing(db_connect()) as db:
             db.execute("UPDATE sessions SET message_id=?,management_message_id=? WHERE id=?",
                        (student.message_id, manager.message_id if manager else None, sid)); db.commit()
@@ -941,11 +934,35 @@ async def open_command(update, context):
         log.warning("تعذر تثبيت رسالة الجلسة")
 
 
+def manager_message_wanted(sid):
+    """رسالة المعلمة في المجموعة للجلسات التي تديرها المعلمة وحدها."""
+    if not MANAGER_IN_GROUP:
+        return False
+    with closing(db_connect()) as db:
+        return not db.execute("SELECT auto FROM sessions WHERE id=?", (sid,)).fetchone()["auto"]
+
+
+async def hand_to_bot(bot, sid):
+    """جلسة فُتحت قبل تفعيل إدارة البوت لحصتها ولم تبدأ أدوارها بعد: يتسلّمها البوت بأسمائها. يعيد: هل يديرها البوت؟"""
+    with closing(db_connect()) as db:
+        s = db.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
+        if s["auto"] or s["status"] != "open" or not _auto().mark(db, sid, s["course"]):
+            return bool(s["auto"])
+        db.execute("UPDATE sessions SET management_message_id=NULL WHERE id=?", (sid,))
+        db.commit()
+    if s["management_message_id"]:
+        try:
+            await bot.delete_message(s["chat_id"], s["management_message_id"])
+        except TelegramError:
+            log.warning("تعذر حذف رسالة المعلمة القديمة")
+    return True
+
+
 async def repost_session_messages(bot, sid, chat_id, thread_id):
     """ينشر رسالة الطالبات (وإدارة المجموعة إن فُعّلت) من جديد لجلسة قائمة ويحدّث معرّفاتها."""
     student = await bot.send_message(chat_id, "جاري فتح الأدوار…", **thread_kwargs(thread_id))
     manager = (await bot.send_message(chat_id, "جاري إعداد لوحة الإدارة…", **thread_kwargs(thread_id))
-               if MANAGER_IN_GROUP else None)
+               if manager_message_wanted(sid) else None)
     with closing(db_connect()) as db:
         db.execute("UPDATE sessions SET message_id=?,management_message_id=? WHERE id=?",
                    (student.message_id, manager.message_id if manager else None, sid)); db.commit()
@@ -1152,6 +1169,7 @@ def apply_manager_action(db, s, action, expect_user=None, arg=""):
         if s["status"] != "running":
             raise _Early("الحصة ليست جارية الآن.")
         db.execute("UPDATE sessions SET status='paused',phase='paused',phase_at=?,called_entry=NULL WHERE id=?", (now_iso(), sid))
+        db.execute("DELETE FROM auto_votes WHERE session_id=?", (sid,))
         answer = "توقفت الحصة مؤقتًا، والأدوار محفوظة."
     elif action == "resume":
         if s["status"] != "paused":
@@ -1189,14 +1207,6 @@ async def callback(update, context):
         await _callback_impl(update, context)
     except _Early as early:
         await safe_answer(update.callback_query, str(early), True)
-    except (_Refresh, _Confirm) as ask:                      # «إنهاء الحصة» يُؤكَّد بضغطة ثانية
-        q = update.callback_query
-        sid = int(q.data.split(":")[2])
-        await safe_answer(q)
-        if isinstance(ask, _Refresh):
-            request_refresh(context, sid)
-        else:
-            await q.message.edit_reply_markup(reply_markup=_auto().confirm_stop_keyboard(sid))
 
 
 async def _callback_impl(update, context):
@@ -1300,11 +1310,6 @@ async def _callback_impl(update, context):
         else:
             if not manager:
                 raise _Early("هذا الزر للمعلمة فقط. زرّك هو الأخضر في رسالة التسجيل." if s["auto"] else "هذه الأداة خاصة بإدارة هذا الموضوع.")
-            if action in {"stopask", "stopno"}:
-                confirm = action == "stopask" and s["auto"] and s["status"] in ("open", "running", "paused")
-                if not confirm:
-                    raise _Refresh
-                raise _Confirm
             answer, announce = apply_manager_action(db, s, action, None, arg)
             db.commit()
     await safe_answer(q, answer, bool(s["auto"]) and action == "join")   # أولًا: تصل الاستجابة للطالبة فورًا
@@ -1517,7 +1522,7 @@ async def auto_open_session(bot, course, teacher, chat_id, thread_id=0, start=No
             log.exception("تعذر إرسال ملصق بدء الأدوار")
         student = await bot.send_message(chat_id, "جاري فتح الأدوار…", **thread_kwargs(thread_id))
         manager = (await bot.send_message(chat_id, "جاري إعداد لوحة الإدارة…", **thread_kwargs(thread_id))
-                   if MANAGER_IN_GROUP else None)
+                   if manager_message_wanted(sid) else None)
         with closing(db_connect()) as db:
             db.execute("UPDATE sessions SET message_id=?,management_message_id=? WHERE id=?",
                        (student.message_id, manager.message_id if manager else None, sid)); db.commit()
