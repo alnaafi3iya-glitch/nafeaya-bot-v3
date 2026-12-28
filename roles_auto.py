@@ -147,6 +147,11 @@ def _who(e, mention=True):
     return f'<a href="tg://user?id={int(e["user_id"])}">{name}</a>' if mention and int(e["user_id"]) > 0 else name
 
 
+def _join_rows(s, style=None):
+    """زر «أخذ دور» في كل رسالة حيّة، فيبقى أمام المتأخرات حتى نهاية الحصة. بلا لون حيث يوجد زر أخضر آخر يُطلب ضغطه."""
+    return [] if s["registration_closed"] else [[R.btn("✋ أخذ دور", f"roles:join:{s['id']}", style)]]
+
+
 def _gone_btn(sid):
     return [R.btn("⛔ توقفت الحصة", f"roles:gone:{sid}")]          # الزر الوحيد للمشكلات: انقطاع النت أو إنهاء المعلمة للحصة
 
@@ -297,19 +302,18 @@ async def call_current(ctx, sid):
         if not cur:
             text = (f"\u200f🌸 انتهت لائحة الأدوار.\n\u200fمن تأخرت وتريد القراءة فلتضغط «أخذ دور» خلال {minutes_ar(c['close'])}." if any_entry else
                     "\u200f🌸 بدأت الحصة، ولم تسجّل أي طالبة بعد.\n\u200f👇 من تريد القراءة فلتضغط الزر الأخضر.")
-            join = [] if s["registration_closed"] else [[R.btn("✋ أخذ دور", f"roles:join:{sid}", "success")]]
             await _send(ctx, s, text + "\n\n\u200f👑 معلمتنا الفاضلة\n\u200fإن انتهت الحصة فاضغطي الزر الأحمر.",
-                        join + [[R.btn("⏹ انتهت الحصة", f"roles:over:{sid}", "danger")]])
+                        _join_rows(s, "success") + [[R.btn("⏹ انتهت الحصة", f"roles:over:{sid}", "danger")]])
         else:
             following = next((e for e in rows if e["id"] != cur["id"]), None)
             await R.send_sticker_event(ctx, s, "next")
             if manual:
-                await _send(ctx, s, _reading_text(cur, following) + missed, _reading_rows(sid, cur))
+                await _send(ctx, s, _reading_text(cur, following) + missed, _reading_rows(s, cur))
             else:
                 second = "\n\u200f(النداء الثاني والأخير)" if cur["misses"] else ""
                 await _send(ctx, s, f"\u200f🔔 <b>حان دورك</b>{second}\n\n\u200f🌹 <b>{_who(cur)}</b> 🌹\n\n\u200f👇 اضغطي الزر الأخضر الآن.\n"
                             f"\u200fننتظرك {minutes_ar(c['present'])}." + _next_line(following) + missed,
-                            [[R.btn("✅ أنا حاضرة", f"roles:here:{sid}:{cur['user_id']}", "success")], _gone_btn(sid)])
+                            [[R.btn("✅ أنا حاضرة", f"roles:here:{sid}:{cur['user_id']}", "success")], *_join_rows(s), _gone_btn(sid)])
     except Forbidden:
         R.log.error("مُنع البوت من الإرسال؛ أُغلقت الجلسة %s", sid)
         _close(sid, "")
@@ -328,9 +332,24 @@ def _reading_text(cur, following):
     return f"\u200f🎙️ تقرأ الآن\n\n\u200f🌹 <b>{_who(cur, False)}</b> 🌹\n\n\u200f👇 {how}" + _next_line(following)
 
 
-def _reading_rows(sid, cur):
+def _reading_rows(s, cur):
     label = "🏁 انتهت قراءتها" if int(cur["user_id"]) < 0 else "🏁 أنهيت دوري"
-    return [[R.btn(label, f"roles:fin:{sid}:{cur['user_id']}", "primary")], _gone_btn(sid)]
+    return [[R.btn(label, f"roles:fin:{s['id']}:{cur['user_id']}", "primary")], *_join_rows(s), _gone_btn(s["id"])]
+
+
+def ready_stage(s, now=None):
+    """0 قبل الموعد (لا تظهر رسالة المعلمة)، 1 عند الموعد، 2 بعد مدة التذكير الثاني."""
+    late = ((now or datetime.now(R.TZ)) - datetime.fromisoformat(s["auto_start"])).total_seconds() / 60
+    return 2 if late >= REMIND_AGAIN else 1 if late >= 0 else 0
+
+
+async def offer_ready(ctx, sid):
+    """عند فتح التسجيل: قبل الموعد لا شيء، والمؤقت يرسل الزر عند الموعد. وما لا موعد له يظهر زره فورًا."""
+    with closing(R.db_connect()) as db:
+        s = _session(db, sid)
+    stage = ready_stage(s) if s["auto_start"] else 0
+    if stage or not s["auto_start"]:
+        await ready_message(ctx, sid, stage)
 
 
 async def ready_message(ctx, sid, stage=0):
@@ -347,7 +366,7 @@ async def ready_message(ctx, sid, stage=0):
     head = {0: "", 1: "\u200f⏰ حان موعد الحصة.\n\n"}.get(stage, "\u200f⏰ ما زلنا ننتظر بدء الحصة.\n\n")
     msg = await ctx.bot.send_message(
         s["chat_id"], f"{head}\u200f👑 <b>{title}</b>\n\n\u200fحين تستعدين اضغطي هذا الزر، فينادي البوت الطالبات بالترتيب.",
-        parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup([[R.btn("▶️ أنا مستعدة، ابدأ النداء", f"roles:ready:{sid}", "primary")]]),
+        parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup([[R.btn("▶️ أنا مستعدة، ابدأ النداء", f"roles:ready:{sid}", "primary")], *_join_rows(s, "success")]),
         **R.session_scope(s))
     with closing(R.db_connect()) as db:
         db.execute("UPDATE sessions SET ready_message_id=?,ready_stage=? WHERE id=?", (msg.message_id, stage, sid)); db.commit()
@@ -377,7 +396,7 @@ async def pause_notice(ctx, sid):
     if s["status"] == "paused":
         await _send(ctx, s, f"\u200f📶 <b>توقفت الحصة قليلًا.</b>\n\u200fانتظرن من فضلكنّ، فأدواركنّ محفوظة.\n\n"
                     f"\u200fإن لم تُستأنف الحصة خلال {minutes_ar(cfg(s)['pause'])} أنهاها البوت ونشر التقرير.",
-                    [[R.btn("▶️ عادت الحصة", f"roles:back:{sid}", "success")], [R.btn("⏹ انتهت الحصة", f"roles:over:{sid}", "danger")]])
+                    [[R.btn("▶️ عادت الحصة", f"roles:back:{sid}", "success")], *_join_rows(s), [R.btn("⏹ انتهت الحصة", f"roles:over:{sid}", "danger")]])
 
 
 async def after_finish(ctx, sid):
@@ -510,7 +529,7 @@ async def student_action(update, context, action, sid, arg):
     try:
         if then == "read":
             await R.edit_message_safe(context.bot, chat_id=s["chat_id"], message_id=q.message.message_id, text=_reading_text(cur, following),
-                                      parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(_reading_rows(sid, cur)))
+                                      parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(_reading_rows(s, cur)))
         elif then == "call":
             await clear_ready(context, sid)
             await call_current(context, sid)
@@ -539,7 +558,7 @@ async def tick_session(ctx, sid, now):
                 R.schedule_push(sid); R.request_refresh(ctx, sid)
                 await clear_ready(ctx, sid)
         elif s["auto_start"]:
-            stage = 2 if late >= REMIND_AGAIN else 1 if late >= 0 else 0
+            stage = ready_stage(s, now)
             if stage > s["ready_stage"]:
                 await ready_message(ctx, sid, stage)
     elif s["status"] == "paused":
@@ -578,7 +597,7 @@ async def tick_session(ctx, sid, now):
         await _send(ctx, s, f"\u200f⏰ <b>هل انتهت قراءة {_who(cur)}؟</b>\n\n\u200f👇 يمكن لأي طالبة مسجّلة أن تجيب.\n"
                     f"\u200fإن لم يصل جواب خلال {minutes_ar(ANSWER_WAIT)} ننادي التالية.",
                     [[R.btn("✅ نعم، انتهت", f"roles:fin:{sid}:{cur['user_id']}", "success")],
-                     [R.btn("🎙️ لا، ما زالت تقرأ", f"roles:still:{sid}:{cur['user_id']}")], _gone_btn(sid)])
+                     [R.btn("🎙️ لا، ما زالت تقرأ", f"roles:still:{sid}:{cur['user_id']}")], *_join_rows(s), _gone_btn(sid)])
 
 
 async def tick(ctx, now=None):

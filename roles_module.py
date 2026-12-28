@@ -1037,11 +1037,11 @@ async def open_command(update, context):
 
 
 async def offer_start(bot, sid):
-    """زر «أنا مستعدة» للجلسات التي يديرها البوت."""
+    """زر «أنا مستعدة» للجلسات التي يديرها البوت: يظهر في موعد الحصة لا قبله."""
     with closing(db_connect()) as db:
         auto = db.execute("SELECT auto FROM sessions WHERE id=?", (sid,)).fetchone()["auto"]
     if auto:
-        await _auto().ready_message(_BotCtx(bot), sid)
+        await _auto().offer_ready(_BotCtx(bot), sid)
 
 
 def manager_message_wanted(sid):
@@ -1365,6 +1365,8 @@ async def _callback_impl(update, context):
                                   (sid, q.from_user.id)).fetchone()
             if existing and existing["status"] == "done":
                 raise _Early("أتممتِ دورك في هذه الحصة.")
+            if existing and s["auto"] and s["status"] == "running" and existing["status"] == "current":   # حان دورها فضغطت «أخذ دور» سهوًا
+                raise _Early("هذا دورك الآن. اضغطي «✅ أنا حاضرة»." if s["phase"] == "calling" else "هذا دورك الآن. إن أنهيتِ قراءتك فاضغطي «أنهيت دوري».")
             if existing and existing["status"] in ("waiting", "current"):     # الغائبة تستطيع التسجيل من جديد إن حضرت متأخرة
                 raise _Early(f"أنت مسجّلة بالفعل، وترتيبك: {_auto().place_of(db, sid, q.from_user.id)}. سنناديك باسمك." if s["auto"] else "لديك دور مسجل بالفعل.")
             main_count = db.execute(
