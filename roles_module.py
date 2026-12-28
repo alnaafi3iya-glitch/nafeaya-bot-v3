@@ -190,7 +190,7 @@ def init_db():
         for definition in ("auto INTEGER NOT NULL DEFAULT 0", "auto_start TEXT", "auto_cfg TEXT", "phase TEXT NOT NULL DEFAULT ''",
                            "phase_at TEXT", "nudges INTEGER NOT NULL DEFAULT 0", "called_entry INTEGER", "call_message_id INTEGER",
                            "stop_reason TEXT NOT NULL DEFAULT ''",
-                           "ready_message_id INTEGER", "call_message_entry INTEGER", "ready_stage INTEGER NOT NULL DEFAULT 0"):                  # انظر roles_auto.py
+                           "silent INTEGER NOT NULL DEFAULT 0", "ready_message_id INTEGER", "call_message_entry INTEGER", "ready_stage INTEGER NOT NULL DEFAULT 0"):                  # انظر roles_auto.py
             add_column(db, "sessions", definition)
         if legacy_sessions:
             db.execute("UPDATE sessions SET status='finished',ended_at=? WHERE status IN ('open','running','review','paused')",
@@ -1293,7 +1293,7 @@ def apply_manager_action(db, s, action, expect_user=None, arg=""):
     elif action == "resume":
         if s["status"] != "paused":
             raise _Early("الحصة مستمرة.")
-        db.execute("UPDATE sessions SET status='running' WHERE id=?", (sid,))
+        db.execute("UPDATE sessions SET status='running',silent=0 WHERE id=?", (sid,))
         _auto().reset_call(db, sid); announce = True
         answer = "تستمر الحصة الآن."
     elif action == "discard":

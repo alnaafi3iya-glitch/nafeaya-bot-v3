@@ -23,6 +23,7 @@ DEFAULTS = {"present": 2, "nudge": 15, "close": 10, "pause": 15}      # بالد
 EMPTY_CLOSE = 30            # حصة بدأت ولم تسجّل فيها أي طالبة: تُغلق بعد هذه المدة
 ANSWER_WAIT = 3             # سُئل «هل انتهت قراءتها؟» ولم يجب أحد: يُسجَّل دورها وتُنادى التالية
 STILL_MORE = 5              # أُجيب «ما زالت تقرأ»: يُعاد السؤال بعد هذه المدة
+SILENT_CALLS = 3            # نداءات متتالية بلا أي جواب: يتوقف النداء ويُسأل «هل ما زالت الحصة مستمرة؟»
 REMIND_AGAIN = 15          # تذكير ثانٍ للمعلمة إن مرّ هذا الوقت على الموعد ولم تبدأ
 CLOSE_LATE = 60             # لم تبدأ المعلمة بعد هذه المدة من الموعد: تُغلق اللائحة بلا تقرير ولا غياب
 ASK_EXPIRES = 120           # سؤال «هل سيكون أخذ أدوار؟» بلا جواب: يُحذف بعد هذه المدة من بداية المجلس
@@ -148,12 +149,12 @@ def _who(e, mention=True):
 
 
 def _join_rows(s, style=None):
-    """زر «أخذ دور» في كل رسالة حيّة، فيبقى أمام المتأخرات حتى نهاية الحصة. بلا لون حيث يوجد زر أخضر آخر يُطلب ضغطه."""
+    """زر «أخذ دور» في رسائل النداء والقراءة ونهاية اللائحة، لا في الأسئلة ولا في التوقف: أزرارها أجوبتها وحدها. بلا لون حيث يوجد زر أخضر آخر يُطلب ضغطه."""
     return [] if s["registration_closed"] else [[R.btn("✋ أخذ دور", f"roles:join:{s['id']}", style)]]
 
 
 def _gone_btn(sid):
-    return [R.btn("⛔ توقفت الحصة", f"roles:gone:{sid}")]          # الزر الوحيد للمشكلات: انقطاع النت أو إنهاء المعلمة للحصة
+    return [R.btn("📶 انقطعت الحصة", f"roles:gone:{sid}")]          # في سؤال «هل انتهت قراءتها؟» وحده، كي لا يُفهم في كل دور أن الحصة انتهت
 
 
 # ───────────── مجالس تحتاج أدوارًا وأخرى لا ─────────────
@@ -313,7 +314,7 @@ async def call_current(ctx, sid):
                 second = "\n\u200f(النداء الثاني والأخير)" if cur["misses"] else ""
                 await _send(ctx, s, f"\u200f🔔 <b>حان دورك</b>{second}\n\n\u200f🌹 <b>{_who(cur)}</b> 🌹\n\n\u200f👇 اضغطي الزر الأخضر الآن.\n"
                             f"\u200fننتظرك {minutes_ar(c['present'])}." + _next_line(following) + missed,
-                            [[R.btn("✅ أنا حاضرة", f"roles:here:{sid}:{cur['user_id']}", "success")], *_join_rows(s), _gone_btn(sid)])
+                            [[R.btn("✅ أنا حاضرة", f"roles:here:{sid}:{cur['user_id']}", "success")], *_join_rows(s)])
     except Forbidden:
         R.log.error("مُنع البوت من الإرسال؛ أُغلقت الجلسة %s", sid)
         _close(sid, "")
@@ -334,7 +335,7 @@ def _reading_text(cur, following):
 
 def _reading_rows(s, cur):
     label = "🏁 انتهت قراءتها" if int(cur["user_id"]) < 0 else "🏁 أنهيت دوري"
-    return [[R.btn(label, f"roles:fin:{s['id']}:{cur['user_id']}", "primary")], *_join_rows(s), _gone_btn(s["id"])]
+    return [[R.btn(label, f"roles:fin:{s['id']}:{cur['user_id']}", "primary")], *_join_rows(s)]
 
 
 def ready_stage(s, now=None):
@@ -390,13 +391,28 @@ async def clear_ready(ctx, sid):
     await _delete(ctx, s["chat_id"], s["ready_message_id"])
 
 
+def all_silent(db, sid, streak):
+    """لا جواب من أحد: ثلاثة نداءات متتالية، أو نودي على كل من في اللائحة (اثنتين فأكثر) فلم تجب واحدة."""
+    rows = active_rows(db, sid)
+    return bool(rows) and (streak >= SILENT_CALLS or streak >= 2 and len(rows) >= 2 and all(e["misses"] for e in rows))
+
+
+async def silence_question(ctx, sid):
+    with closing(R.db_connect()) as db:
+        s = _session(db, sid)
+    if s["status"] == "paused":
+        await _send(ctx, s, f"\u200f🌸 <b>هل ما زالت الحصة مستمرة؟</b>\n\n\u200fنادينا الطالبات ولم يصلنا جواب، فتوقف النداء مؤقتًا. أدواركنّ محفوظة.\n\n"
+                    f"\u200fإن لم يصل جواب خلال {minutes_ar(cfg(s)['pause'])} أنهى البوت الحصة ونشر التقرير.",
+                    [[R.btn("✅ نعم، مستمرة", f"roles:back:{sid}", "success")], [R.btn("⏹ لا، انتهت الحصة", f"roles:over:{sid}", "danger")]])
+
+
 async def pause_notice(ctx, sid):
     with closing(R.db_connect()) as db:
         s = _session(db, sid)
     if s["status"] == "paused":
         await _send(ctx, s, f"\u200f📶 <b>توقفت الحصة قليلًا.</b>\n\u200fانتظرن من فضلكنّ، فأدواركنّ محفوظة.\n\n"
                     f"\u200fإن لم تُستأنف الحصة خلال {minutes_ar(cfg(s)['pause'])} أنهاها البوت ونشر التقرير.",
-                    [[R.btn("▶️ عادت الحصة", f"roles:back:{sid}", "success")], *_join_rows(s), [R.btn("⏹ انتهت الحصة", f"roles:over:{sid}", "danger")]])
+                    [[R.btn("▶️ عادت الحصة", f"roles:back:{sid}", "success")], [R.btn("⏹ انتهت الحصة", f"roles:over:{sid}", "danger")]])
 
 
 async def after_finish(ctx, sid):
@@ -511,6 +527,7 @@ async def student_action(update, context, action, sid, arg):
                 place = place_of(db, sid, uid)
                 raise R._Early(f"هذا الزر لـ«{cur['display_name'][:40]}» الآن. " + (f"ترتيبك: {place}، وسنناديك باسمك." if place else
                                "لأخذ دور اضغطي الزر الأخضر «أخذ دور» في رسالة التسجيل."))
+            db.execute("UPDATE sessions SET silent=0 WHERE id=?", (sid,))
             if action == "fin":
                 R.apply_manager_action(db, s, "done")
                 then, answer = "call", "بارك الله فيكِ، سُجّل دورك." if uid == cur["user_id"] else "تم."
@@ -518,7 +535,7 @@ async def student_action(update, context, action, sid, arg):
                 if action == "here" and s["phase"] == "reading":
                     raise R._Early("سُجّل حضورك. اقرئي، ثم اضغطي «أنهيت دوري».")
                 back = 0 if action == "here" else max(0, cfg(s)["nudge"] - STILL_MORE)
-                db.execute("UPDATE sessions SET phase='reading',phase_at=?,nudges=0 WHERE id=?",
+                db.execute("UPDATE sessions SET phase='reading',phase_at=?,nudges=0,silent=0 WHERE id=?",
                            ((datetime.now(R.TZ) - timedelta(minutes=back)).isoformat(), sid))
                 then, answer = "read", "تفضلي بالقراءة. بعدها اضغطي الزر الأزرق «أنهيت دوري»." if action == "here" else "حسنًا، ننتظر."
         db.commit()
@@ -577,8 +594,20 @@ async def tick_session(ctx, sid, now):
                 return                                   # أجابت أو تغيّر الدور في اللحظة نفسها
             db.execute("UPDATE entries SET misses=misses+1 WHERE id=?", (cur["id"],))
             R.apply_manager_action(db, fresh, "absent" if cur["misses"] else "defer")
+            db.execute("UPDATE sessions SET silent=silent+1 WHERE id=?", (sid,)); db.commit()
+            quiet = all_silent(db, sid, fresh["silent"] + 1)
+            if quiet:
+                R.apply_manager_action(db, _session(db, sid), "hold")
         R.schedule_push(sid); R.request_refresh(ctx, sid)
-        await call_current(ctx, sid)
+        if not quiet:
+            await call_current(ctx, sid)
+            return
+        try:
+            await silence_question(ctx, sid)
+        except Exception:                                # لم يصل السؤال: لا تبقى الحصة متوقفة دون علمهن
+            with closing(R.db_connect()) as db:
+                R.apply_manager_action(db, _session(db, sid), "resume")
+            raise
     elif s["phase"] == "reading" and s["nudges"]:
         if waited < ANSWER_WAIT:
             return
@@ -597,7 +626,7 @@ async def tick_session(ctx, sid, now):
         await _send(ctx, s, f"\u200f⏰ <b>هل انتهت قراءة {_who(cur)}؟</b>\n\n\u200f👇 يمكن لأي طالبة مسجّلة أن تجيب.\n"
                     f"\u200fإن لم يصل جواب خلال {minutes_ar(ANSWER_WAIT)} ننادي التالية.",
                     [[R.btn("✅ نعم، انتهت", f"roles:fin:{sid}:{cur['user_id']}", "success")],
-                     [R.btn("🎙️ لا، ما زالت تقرأ", f"roles:still:{sid}:{cur['user_id']}")], *_join_rows(s), _gone_btn(sid)])
+                     [R.btn("🎙️ لا، ما زالت تقرأ", f"roles:still:{sid}:{cur['user_id']}")], _gone_btn(sid)])
 
 
 async def tick(ctx, now=None):

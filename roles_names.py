@@ -7,6 +7,7 @@ import asyncio
 import html
 import re
 import time
+import unicodedata
 from contextlib import closing
 from datetime import datetime
 
@@ -26,8 +27,14 @@ PREFIX = re.compile(r"^(?:(?:ا|أ|إ)سمي|(?:ا|أ)نا)\s+")
 NOT_NAMES = {"نعم", "لا", "حاضر", "حاضرة", "تم", "شكرا", "شكرًا", "السلام عليكم", "وعليكم السلام", "السلام عليكم ورحمة الله وبركاته"}
 
 
+def _latin(name):
+    """في الاسم حرف لاتيني واحد على الأقل، ولو مزخرفًا. الرموز وبقية الزخارف لا تُحسب."""
+    return any(c.isalpha() and unicodedata.name(c, "").startswith("LATIN") for c in unicodedata.normalize("NFKC", name or ""))
+
+
 def is_arabic(name):
-    return len(AR.findall(name or "")) >= 2
+    """اسم عربي خالص. «Nour 🤲 الله يرحمك» ليس كذلك: فيه عبارة عربية والاسم نفسه لاتيني."""
+    return len(AR.findall(name or "")) >= 2 and not _latin(name)
 
 
 def clean(text):
