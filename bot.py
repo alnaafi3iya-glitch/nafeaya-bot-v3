@@ -1497,6 +1497,12 @@ def class_courses_in_dest(chat_id: int, thread_id: int) -> list[tuple[str, str]]
     return out
 
 
+async def roles_chats(bot, chats: list) -> list:
+    """وجهات أخذ الأدوار: مجموعات الطالبات دون «مراقبة» والقنوات العامة. إن لم يكن للحصة غيرها بقيت."""
+    kept = [(name, dest) for name, dest in chats if dest != GROUPS["مراقبة"] and not await is_channel(bot, dest)]
+    return kept or chats
+
+
 async def roles_auto_open(bot, lesson: dict, dest: int) -> None:
     """بعد نجاح تذكير الثلاثين دقيقة: يفتح أخذ الأدوار في الوجهة نفسها إن فُعّلت الحصة في اللوحة. لا يؤثر فيه أي فشل."""
     if DRY_RUN or not ROLES_ENABLED or not env_bool("ROLES_AUTO_OPEN", True):
@@ -1504,6 +1510,8 @@ async def roles_auto_open(bot, lesson: dict, dest: int) -> None:
     try:
         import roles_module
         chat_id, thread_id = split_route(dest)
+        if dest not in [d for _, d in await roles_chats(bot, get_all_course_chat_ids(lesson))]:
+            return
         await asyncio.sleep(1)
         h, m = parse_lesson_time(lesson)
         now = datetime.now(TZ)
