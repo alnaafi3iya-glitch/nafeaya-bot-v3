@@ -1830,6 +1830,30 @@ def forms_due_on(day) -> list[tuple]:
         db.close()
 
 
+_CHANNELS: dict[int, bool] = {}
+
+
+async def is_channel(bot, dest: int) -> bool:
+    """هل الوجهة قناة بث؟ يُسأل تيليغرام مرة واحدة لكل وجهة. عند التعذر تُعامل كمجموعة، ويُعاد السؤال لاحقًا."""
+    chat = split_route(dest)[0]
+    if chat not in _CHANNELS:
+        try:
+            _CHANNELS[chat] = (await bot.get_chat(chat)).type == "channel"
+        except Exception as exc:
+            print(f"⚠️ تعذرت معرفة نوع الوجهة {fmt_dest(dest)}: {exc}")
+            return False
+    return _CHANNELS[chat]
+
+
+async def form_chats(bot, chats: list) -> list:
+    """وجهات استمارة الحضور: مجموعات الدورة دون القنوات العامة التي تُعلن فيها الحصة.
+    إن لم يكن للحصة إلا القناة بقيت، كي لا تضيع الاستمارة بصمت."""
+    kept = [(name, dest) for name, dest in chats if not await is_channel(bot, dest)]
+    if not kept and chats:
+        print("⚠️ لا مجموعة للحصة غير القناة؛ تُرسل الاستمارة إليها. أضيفي مجموعة الدورة في اللوحة")
+    return kept or chats
+
+
 async def send_form_last_day(now: datetime | None = None):
     """صباح آخر يوم من المهلة: تذكير واحد لكل مجموعة أُرسلت إليها الاستمارة."""
     if not ATTENDANCE_FORMS:
@@ -1854,6 +1878,9 @@ async def send_form_last_day(now: datetime | None = None):
         same_day = [l for l in rows if day_number(l.get("اليوم", "")) == day.weekday()]
         if same_day and all(session_day in l.get("استمارة_ملغاة", "").split(",") for l in same_day):
             continue                                 # أُلغي المجلس بعد إرسال استمارته
+        dests = get_session_chat_ids(rows)
+        if await is_channel(bot, chat_id) and chat_id not in [d for _, d in await form_chats(bot, dests)]:
+            continue                                 # استمارة أُرسلت إلى القناة قبل استثناء القنوات
         link = next((l["استمارة"] for l in rows if l.get("استمارة", "").strip()), link)      # الرابط المصحَّح إن غُيّر
         key = (now.strftime("%Y-%m-%d"), "form_last", chat_id, normalize_text(course_name), session_day)
         claimed = False
@@ -1910,7 +1937,7 @@ async def send_attendance_forms(now: datetime | None = None):
         days = form_days(lesson)
         due = now.date() + timedelta(days=days) if days is not None else None
         text = build_attendance_form(course_name, link, due)
-        for group_name, chat_id in get_all_course_chat_ids(lesson):
+        for group_name, chat_id in await form_chats(bot, get_all_course_chat_ids(lesson)):
             delivery_key = ("form", chat_id, day_number(lesson.get("اليوم", "")), h, m, normalize_text(course_name))
             claimed = False
             content_sent = False
