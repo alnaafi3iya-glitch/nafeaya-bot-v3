@@ -1213,22 +1213,7 @@ async def send_evening_reminders():
         lesson      = data["lesson"]
         course_name = data["name"]
 
-        # ── اعتذارات (مشترك بين النوعين) ─────────────────────────────
-        for ap in data["apologies"]:
-            teacher = ap.get("المعلمة", "").strip()
-            for group_name, chat_id in get_all_course_chat_ids(ap):
-                try:
-                    if not claim_delivery(now.strftime("%Y-%m-%d"), "evening-apology", chat_id, course_name, teacher):
-                        continue
-                    await send_sticker(bot, chat_id, excuse_sticker(teacher, course_name))
-                    await asyncio.sleep(0.5)
-                    await send_text(bot, chat_id, build_excuse(teacher, course_name, "غداً", ap))
-                    print(f"✅ اعتذار ليلي → {group_name} | {course_name} | {teacher}")
-                    sent += 1
-                except Exception as e:
-                    failures += 1
-                    print(f"❌ فشل اعتذار → {group_name}: {e}")
-
+        # الاعتذارات لا تُعلن مساءً: إعلانها واحد قبل الحصة بساعة (announce_excuses).
         if not data["sessions"]:
             continue
         session_chats = get_session_chat_ids(data["sessions"])
@@ -1526,20 +1511,77 @@ async def roles_auto_open(bot, lesson: dict, dest: int) -> None:
         print(f"⚠️ تعذر فتح جلسة الأدوار تلقائيًا → {fmt_dest(dest)}: {exc}")
 
 
+# إعلان الاعتذار: قبل الحصة بساعة. ما سُجّل بعد ذلك يُعلن في أول فحص (كل 5 دقائق) حتى موعد التذكير.
+EXCUSE_BEFORE_MIN = 60
+EXCUSE_UNTIL_MIN  = 27
+
+
+async def announce_excuses(bot: Bot, rows: list[dict], now: datetime) -> tuple[int, int]:
+    """إعلان واحد لكل اعتذار في كل مجموعة. المفتاح بتاريخ الحصة نفسها واسم المعلمة:
+    فلا يتكرر عند منتصف الليل، ولا تُحجب معلمة اعتذرت بعد زميلتها."""
+    sent = failures = 0
+    due: dict[tuple, list[tuple]] = {}
+    for row in rows:
+        if row.get("الحالة", "").strip() != "اعتذار" or not course_selected(row):
+            continue
+        try:
+            h, m = parse_lesson_time(row)
+            diff = minutes_until_lesson(row, now)
+        except ValueError as exc:
+            print(f"⚠️ اعتذار متجاوز في {row.get('الدورة', '')}: {exc}")
+            continue
+        if not FORCE_SEND and not (EXCUSE_UNTIL_MIN < diff <= EXCUSE_BEFORE_MIN + 2):
+            continue
+        course = normalize_text(row.get("الدورة", ""))
+        date   = (now + timedelta(minutes=diff)).strftime("%Y-%m-%d")
+        for group_name, chat_id in get_all_course_chat_ids(row):
+            key = (date, "excuse", chat_id, h, m, course, normalize_text(row.get("المعلمة", "")))
+            due.setdefault((chat_id, date, h, m, course), []).append((group_name, key, row))
+
+    for (chat_id, *_), items in due.items():
+        if (TEST_MODE or DRY_RUN) and sent >= TEST_LIMIT:
+            break
+        claimed: list[tuple] = []
+        content_sent = False
+        group_name = items[0][0]
+        try:
+            fresh = []
+            for _, key, row in items:
+                if claim_delivery(*key):
+                    claimed.append(key)
+                    fresh.append(row)
+            for lesson in merge_same_day_reminder_rows(fresh):
+                teacher     = lesson.get("المعلمة", "").strip()
+                course_name = lesson.get("الدورة", "").strip()
+                await send_sticker(bot, chat_id, excuse_sticker(teacher, course_name))
+                await asyncio.sleep(0.5)
+                await send_text(bot, chat_id, build_excuse(teacher, course_name, "اليوم", lesson))
+                content_sent = True
+                print(f"✅ اعتذار → {group_name} | {course_name} | {teacher}")
+                sent += 1
+        except Exception as e:
+            if not content_sent and not isinstance(e, NetworkError):
+                for key in claimed:
+                    release_delivery(*key)
+            failures += 1
+            print(f"❌ فشل اعتذار → {group_name}: {e}")
+    return sent, failures
+
+
 async def send_day_reminders():
     bot  = Bot(token=TOKEN)
     now  = datetime.now(TZ)
 
     try:
-        lessons = merge_same_day_reminder_rows([row for row in get_lessons() if reminder_enabled(row)])
+        rows = [row for row in get_lessons() if reminder_enabled(row)]
+        lessons = merge_same_day_reminder_rows(rows)
     except Exception as e:
         await report_failure(bot, str(e))
         raise
     day_slot = now.replace(minute=(now.minute // 5) * 5, second=0, microsecond=0)
     if not FORCE_SEND and not claim_job_window("day", day_slot.strftime("%Y-%m-%d %H:%M")):
         return
-    sent      = 0
-    failures  = 0
+    sent, failures = await announce_excuses(bot, rows, now)
     shared_stickers: set = _get_day_sent_keys(now.strftime("%Y-%m-%d") + ":stickers")
 
     for lesson in lessons:
@@ -1587,28 +1629,8 @@ async def send_day_reminders():
             f"📆 التاريخ: {LRE}{today_str}{PDF}"
         ) if link else None
 
-        # ── اعتذار (مشترك) ──────────────────────────────────────────
         if status == "اعتذار":
-            for group_name, chat_id in get_all_course_chat_ids(lesson):
-                delivery_key = day_delivery_key(lesson, chat_id, h, m)
-                claimed = False
-                content_sent = False
-                try:
-                    claimed = claim_delivery(now.strftime("%Y-%m-%d"), *delivery_key)
-                    if not claimed:
-                        continue
-                    await send_sticker(bot, chat_id, excuse_sticker(teacher, course_name))
-                    await asyncio.sleep(0.5)
-                    await send_text(bot, chat_id, build_excuse(teacher, course_name, "اليوم", lesson))
-                    content_sent = True
-                    print(f"✅ اعتذار اليوم → {group_name} | {course_name}")
-                    sent += 1
-                except Exception as e:
-                    if claimed and not content_sent and not isinstance(e, NetworkError):
-                        release_delivery(now.strftime("%Y-%m-%d"), *delivery_key)
-                    failures += 1
-                    print(f"❌ فشل اعتذار → {group_name}: {e}")
-            continue
+            continue                       # تُعلنه announce_excuses قبل الحصة بساعة
 
         # ════════════════════════════════════════════════════
         #  متعدد → صورة_اليوم + رابط (30 دقيقة)

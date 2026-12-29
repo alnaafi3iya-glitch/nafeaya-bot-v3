@@ -187,6 +187,10 @@ def init_db():
             db.execute("UPDATE sessions SET registration_closed=1 WHERE status IN ('running','paused','review','finished')")
         add_column(db, "entries", "queue_type TEXT NOT NULL DEFAULT 'main'")
         add_column(db, "entries", "misses INTEGER NOT NULL DEFAULT 0")               # قرأت من بعدها قبلها (الإدارة الآلية)
+        add_column(db, "entries", "partial INTEGER NOT NULL DEFAULT 0")              # بدأت ولم تكمل، ثم أخذت دورًا جديدًا
+        add_column(db, "sessions", "report_message_id INTEGER")                      # للتعديل بعد النشر (roles_edit.py)
+        add_column(db, "sessions", "add_ask_id INTEGER")
+        add_column(db, "entries", "warned TEXT")                                     # تنبيه احترام الترتيب: صاحبة الدور|الوقت
         add_column(db, "entries", "late INTEGER NOT NULL DEFAULT 0")                 # سجّلت قراءتها بزر «قرأتُ ونسيت الضغط»
         for definition in ("auto INTEGER NOT NULL DEFAULT 0", "auto_start TEXT", "auto_cfg TEXT", "phase TEXT NOT NULL DEFAULT ''",
                            "phase_at TEXT", "nudges INTEGER NOT NULL DEFAULT 0", "called_entry INTEGER", "call_message_id INTEGER",
@@ -462,6 +466,11 @@ _COMMAND_BOT = {"bot": None}
 def _auto():
     import roles_auto                    # يستورد هذا الملف، فيُحمَّل عند الحاجة
     return roles_auto
+
+
+def _edit():
+    import roles_edit
+    return roles_edit
 
 
 def _names():
@@ -765,6 +774,7 @@ def sticker_id(db, chat_id, event):
 
 _ASSETS = Path(__file__).resolve().parent / "assets"
 BUNDLED_STICKERS = {"open": _ASSETS / "roles_open.webp",
+                    "guide": _ASSETS / "roles_guide.webm",           # خطوات أخذ الدور، للحصص التي يديرها البوت
                     "finish": _ASSETS / "kaffarat_majlis.webm"}      # كفارة المجلس بعد التقرير
 _panel_stickers = {"at": 0.0, "data": {}}
 _bundled_ids = {}          # event -> file_id بعد أول رفع (يوفّر إعادة الرفع)
@@ -1018,6 +1028,7 @@ async def open_command(update, context):
     if sticker_sent is False:
         await update.effective_message.reply_text(
             "⚠️ فُتح التسجيل، لكن تعذر إرسال ملصق البداية. تحققي من صلاحية إرسال الملصقات ثم أعيدي ضبطه.")
+    await _auto().send_guide(context, s)
     try:
         student = await context.bot.send_message(chat_id, "جاري فتح الأدوار…", **thread_kwargs(thread_id))
         manager = (await context.bot.send_message(chat_id, "جاري إعداد لوحة الإدارة…", **thread_kwargs(thread_id))
@@ -1305,7 +1316,7 @@ def apply_manager_action(db, s, action, expect_user=None, arg=""):
     elif action == "stop":
         if s["status"] == "finished":
             raise _Early("انتهت الحصة.")
-        db.execute("UPDATE entries SET status='done' WHERE session_id=? AND status='current'", (sid,))
+        _auto().seal(db, sid)
         db.execute("UPDATE sessions SET status='finished',ended_at=?,stop_reason='teacher',phase='' WHERE id=?", (now_iso(), sid))
         answer = "انتهت الحصة، وسيُنشر التقرير."
     elif action == "limitup":
@@ -1345,6 +1356,8 @@ async def _callback_impl(update, context):
         raise _Early("زر غير صالح.")
     if action in {"askyes", "askno"}:
         await _auto().ask_answer(update, context, sid, action == "askyes"); return
+    if action in _edit().ACTIONS:
+        await _edit().action(update, context, action, sid, arg); return
     if action in _auto().STUDENT_ACTIONS:
         await _auto().student_action(update, context, action, sid, arg); return
     tg_admin = False
@@ -1367,7 +1380,11 @@ async def _callback_impl(update, context):
                 raise _Early("التسجيل مغلق حاليًا.")
             existing = db.execute("SELECT * FROM entries WHERE session_id=? AND user_id=?",
                                   (sid, q.from_user.id)).fetchone()
-            if existing and existing["status"] == "done":
+            if existing and existing["status"] == "done" and s["auto"]:      # انقطعت ولم تكمل: دور جديد بتأكيد، فلا تضيع قراءة من ضغطت سهوًا
+                if not _auto().confirmed(db, existing, "again"):
+                    raise _Early("قراءتك مسجّلة ✅\n\nإن انقطعتِ ولم تكملي، فاضغطي «أخذ دور» مرة ثانية لتأخذي دورًا جديدًا.")
+                db.execute("UPDATE entries SET partial=1,late=0 WHERE id=?", (existing["id"],))
+            elif existing and existing["status"] == "done":
                 raise _Early("أتممتِ دورك في هذه الحصة.")
             if existing and s["auto"] and s["status"] == "running" and existing["status"] == "current":   # حان دورها فضغطت «أخذ دور» سهوًا
                 raise _Early("قراءتك مسجّلة ✅ بارك الله فيكِ.")
@@ -1472,19 +1489,21 @@ async def _callback_impl(update, context):
 
 def _mark_kind(r):
     """علامة الطالبة في تقرير حصة يديرها البوت."""
+    if int(r["user_id"]) < 0 and r["status"] in ("done", "waiting", "current"):
+        return "✍️"
     if r["status"] == "done":
         return "☑️" if r["late"] else "✅"
     if r["status"] in ("waiting", "current"):
-        return "✍️" if int(r["user_id"]) < 0 else "⌛"
-    return {"absent": "❌", "excused": "♻️", "cancelled": "↩️"}[r["status"]]
+        return "⌛"
+    return {"partial": "🔄", "absent": "❌", "excused": "♻️", "cancelled": "↩️"}[r["status"]]
 
 
 def report_text(db, sid, preview=False):
     s = db.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
     rows = db.execute("SELECT * FROM entries WHERE session_id=? ORDER BY registered_at,id", (sid,)).fetchall()
     pending = "لم تُسجَّل قراءتها" if s["auto"] else "لم يُحسم دورها"
-    marks = [({"done"}, "✅", "قرأت" if s["auto"] else "أتمّت دورها"), ({"done"}, "☑️", "سجّلت قراءتها قبل التقرير"), ({"absent"}, "❌", "غائبة عند النداء"), ({"excused"}, "♻️", "معتذرة"),
-             ({"cancelled"}, "↩️", "ألغت دورها"), ({"waiting"}, "✍️", "أُضيفت بالاسم، ولا حساب لها تضغط به"), ({"waiting", "current"}, "⌛", pending)]
+    marks = [({"done"}, "✅", "قرأت" if s["auto"] else "أتمّت دورها"), ({"done"}, "☑️", "سجّلت قراءتها قبل التقرير"), ({"partial"}, "🔄", "بدأت ولم تكمل"), ({"absent"}, "❌", "غائبة" if s["auto"] else "غائبة عند النداء"), ({"excused"}, "♻️", "معتذرة"),
+             ({"cancelled"}, "↩️", "ألغت دورها"), ({"done", "waiting", "current"}, "✍️", "أضافتها المعلمة بالاسم"), ({"waiting", "current"}, "⌛", pending)]
     if not s["auto"]:
         marks = [m for m in marks if m[1] not in ("☑️", "✍️")]
     started = datetime.fromisoformat(s["created_at"]).astimezone(TZ)
@@ -1532,15 +1551,19 @@ async def send_final_report(context, sid):
     with closing(db_connect()) as db:
         s = db.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
         text = report_text(db, sid)
-    await context.bot.send_message(s["chat_id"], text, parse_mode=ParseMode.HTML, **session_scope(s))
+    msg = await context.bot.send_message(s["chat_id"], text, parse_mode=ParseMode.HTML, **session_scope(s),
+                                         **({"reply_markup": _edit().open_button(sid)} if s["auto"] else {}))
+    if s["auto"]:
+        with closing(db_connect()) as db:
+            db.execute("UPDATE sessions SET report_message_id=? WHERE id=?", (msg.message_id, sid)); db.commit()
 
 
 async def set_sticker_command(update, context):
     if not await is_allowed_manager(update, context):
         await deny(update.effective_message); return
     event = (context.args[0].lower() if context.args else "")
-    if event not in {"open", "next", "finish"}:
-        await update.effective_message.reply_text("الأنواع المتاحة: open أو next أو finish"); return
+    if event not in {"open", "guide", "next", "finish"}:
+        await update.effective_message.reply_text("الأنواع المتاحة: open أو guide أو next أو finish"); return
     replied = update.effective_message.reply_to_message
     if not replied or not replied.sticker:
         await update.effective_message.reply_text("ردّي بهذا الأمر على الملصق المطلوب."); return
@@ -1655,6 +1678,7 @@ async def open_session(bot, course, teacher, chat_id, thread_id=0, start=None, t
             await send_sticker_event(ctx, s, "open")            # الملصق قبل الجلسة؛ فشله لا يمنع الفتح
         except Exception:
             log.exception("تعذر إرسال ملصق بدء الأدوار")
+        await _auto().send_guide(ctx, s)
         student = await bot.send_message(chat_id, "جاري فتح الأدوار…", **thread_kwargs(thread_id))
         manager = (await bot.send_message(chat_id, "جاري إعداد لوحة الإدارة…", **thread_kwargs(thread_id))
                    if manager_message_wanted(sid) else None)
@@ -1714,6 +1738,8 @@ def register_roles(application, *, group=0):
     for command, handler in commands.items():
         application.add_handler(CommandHandler(command, handler, filters=groups_only), group=group)
     _names().register(application, groups_only)
+    from telegram.ext import MessageHandler                 # في مجموعة مستقلة (-2) كي لا يحجب غيره
+    application.add_handler(MessageHandler(groups_only & ~filters.StatusUpdate.ALL, _auto().on_group_message, block=False), group=-2)
     application.add_handler(
         CallbackQueryHandler(callback, pattern=r"^roles:[a-z]+:[0-9]+(:-?[0-9]+)?$"),
         group=group,
