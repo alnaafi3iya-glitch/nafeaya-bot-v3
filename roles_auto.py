@@ -22,6 +22,7 @@ import roles_module as R
 DEFAULTS = {"nudge": 15, "end": 30, "pause": 15}        # بالدقائق: القراءة المعتادة، وانتظار «انتهت الحصة» بعدها، وأقصى توقف
 ENDED_WAIT = 10             # ضُغط «انتهت الحصة» وبقيت أسماء: مهلة لمن قرأت ونسيت الضغط، ثم التقرير
 CLOSE_LATE = 60             # لم تقرأ أي طالبة خلال هذه المدة من الموعد: تُغلق اللائحة بلا تقرير
+MANUAL_WAIT = 2             # جلسة /roles_open لا موعد لها: يظهر زر القراءة بعد هذه المدة من فتح التسجيل، لا معه
 CLOSE_MANUAL = 180          # والمثل لجلسة فُتحت بـ /roles_open ولا موعد لها
 JUST_STARTED = 2            # ضغطة طالبة أخرى خلال هذه المدة من بدء القارئة سهو (كأن يضغطن معًا أول الحصة): لا تُغلق دورها
 OUT_OF_TURN = 3             # من ضغطت قبل دورها تُنبَّه، ولا تُقبل إلا إن ضغطت ثانية خلال هذه المدة: قد تكون صاحبة الدور غائبة
@@ -47,13 +48,13 @@ def minutes():
     return out
 
 
-def mark(db, sid, course, start=None, times=""):
+def mark(db, sid, course, start=None, times="", hold=0):
     """يدير البوت كل جلسة. ويُستثنى تكرار الحصة نفسها في مجموعة ثانية، كي لا ينادي طالبتين معًا."""
     stamp = start.isoformat() if start else None
     if start and db.execute("SELECT 1 FROM sessions WHERE auto=1 AND course=? AND auto_start=? AND id<>?", (course, stamp, sid)).fetchone():
         return False
     db.execute("UPDATE sessions SET auto=1,auto_start=?,auto_cfg=? WHERE id=?",
-               (stamp, json.dumps({**minutes(), "times": times}, ensure_ascii=False), sid))
+               (stamp, json.dumps({**minutes(), "times": times, **({"from": (datetime.now(R.TZ) + timedelta(minutes=hold)).isoformat()} if hold else {})}, ensure_ascii=False), sid))
     return True
 
 
@@ -346,7 +347,7 @@ def message_of(db, s, mention=True):
     if not cur:
         if has_read(db, s["id"]):
             return f"\u200f⏭ التالية: <b>{_who(rows[0], mention)}</b>", read + join + late
-        return "\u200fالمدرسة النافعية\n\n\u200f<b>قبل أن تبدئي القراءة</b>\n\u200fضغطة واحدة لتوثيق قراءتكِ 👇", read + join
+        return "\u200fالمدرسة النافعية\n\n\u200f🌿 <b>حان موعد الحصة، نبدأ على بركة الله</b>\n\n\u200fقبل أن تبدئي القراءة\n\u200fضغطة واحدة لتوثيق قراءتكِ 👇", read + join
     return f"\u200f🎙️ تقرأ الآن: <b>{_who(cur, False)}</b>\n\n\u200f⏭ التالية: <b>{_who(rows[0], mention)}</b>", read + join + late
 
 
@@ -402,7 +403,8 @@ async def refresh_call(ctx, sid):
 
 
 def is_due(s, now=None):
-    return not s["auto_start"] or (now or datetime.now(R.TZ)) >= datetime.fromisoformat(s["auto_start"])
+    start = s["auto_start"] or cfg(s).get("from")
+    return not start or (now or datetime.now(R.TZ)) >= datetime.fromisoformat(start)
 
 
 async def offer_ready(ctx, sid):

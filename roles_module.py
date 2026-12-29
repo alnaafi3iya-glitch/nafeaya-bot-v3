@@ -1021,7 +1021,7 @@ async def open_command(update, context):
                           teacher, now_iso(), "open", capacity, 1,
                           update.effective_user.id, now_iso()))
         sid = cur.lastrowid
-        _auto().mark(db, sid, title)
+        _auto().mark(db, sid, title, hold=_auto().MANUAL_WAIT)
         db.commit()
         s = db.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
     sticker_sent = await send_sticker_event(context, s, "open")
