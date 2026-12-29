@@ -3,7 +3,7 @@
 البوت لا يسمع التلاوة: ضغطة القارئة تثبت حضورها وتُغلق دور من قبلها. «أخذ دور» شرط لها: من ليست في اللائحة لا تُسجَّل قراءتها.
 لا يُنقل دور ولا تُحسب غائبة بمهلة. وقبل التقرير فرصة لمن قرأت ونسيت الضغط. المُدد من اللوحة، والحالة كلها محفوظة في القاعدة.
 
-المراحل (sessions.phase): "" تُنشر الرسالة | wait لا قارئة الآن | reading تقرأ | wrap سؤال من نسيت قبل التقرير | paused توقف مؤقت.
+المراحل (sessions.phase): "" تُنشر الرسالة | wait لا قارئة الآن | reading تقرأ | wrap سكوت طويل: سؤال هل انتهت | ended انتهت وبقيت أسماء: مهلة من نسيت | paused توقف مؤقت.
 """
 import asyncio
 import html
@@ -19,14 +19,15 @@ from telegram.error import Forbidden, RetryAfter, TelegramError
 
 import roles_module as R
 
-DEFAULTS = {"nudge": 15, "close": 10, "pause": 15}      # بالدقائق: القراءة المعتادة، ومهلة من نسيت قبل التقرير، وأقصى توقف
+DEFAULTS = {"nudge": 15, "end": 30, "pause": 15}        # بالدقائق: القراءة المعتادة، وانتظار «انتهت الحصة» بعدها، وأقصى توقف
+ENDED_WAIT = 10             # ضُغط «انتهت الحصة» وبقيت أسماء: مهلة لمن قرأت ونسيت الضغط، ثم التقرير
 CLOSE_LATE = 60             # لم تقرأ أي طالبة خلال هذه المدة من الموعد: تُغلق اللائحة بلا تقرير
 CLOSE_MANUAL = 180          # والمثل لجلسة فُتحت بـ /roles_open ولا موعد لها
 JUST_STARTED = 2            # ضغطة طالبة أخرى خلال هذه المدة من بدء القارئة سهو (كأن يضغطن معًا أول الحصة): لا تُغلق دورها
 ASK_EXPIRES = 120           # سؤال «هل سيكون أخذ أدوار؟» بلا جواب: يُحذف بعد هذه المدة من بداية المجلس
 TICK = 5.0
 OLD_ACTIONS = {"ready", "here", "fin", "still", "gone", "back", "over"}      # أزرار رسائل نُشرت قبل هذا الإصدار
-STUDENT_ACTIONS = {"read", "forgot", "leave"} | OLD_ACTIONS
+STUDENT_ACTIONS = {"read", "forgot", "leave", "end"} | OLD_ACTIONS
 END_NOTE = {"teacher": "أنهت المعلمة الحصة.", "cut": "توقفت الحصة ولم تُستأنف، فأُغلقت اللائحة."}
 
 
@@ -252,7 +253,8 @@ async def _strip(ctx, chat_id, message_id):
 
 def reset_call(db, sid):
     """يُستدعى عند كل تغيّر للقارئة، فتُنشر الرسالة مرة واحدة أيًّا كان من سبق إليها: الزر أم المؤقت."""
-    db.execute("UPDATE sessions SET called_entry=NULL,phase='' WHERE id=? AND auto=1", (sid,))
+    db.execute("UPDATE sessions SET called_entry=NULL,phase='',nudges=0 WHERE id=? AND auto=1", (sid,))
+    db.execute("DELETE FROM auto_votes WHERE session_id=?", (sid,))
 
 
 def waiting(db, sid):
@@ -265,21 +267,31 @@ def has_read(db, sid):
 
 
 def message_of(db, s):
-    """(النص، الأزرار) للرسالة الجارية: زر القراءة، وتحته «أخذ دور» لمن ليست في اللائحة."""
+    """(النص، الأزرار) للرسالة الجارية: زر القراءة، وتحته «أخذ دور» لمن ليست في اللائحة.
+    «انتهت الحصة» يظهر حين يقرأ كل من في اللائحة، أو إذا طال الوقت بلا ضغطة: فقد تكون البقية غائبات."""
     read = [[R.btn("🎙️ أقرأ الآن", f"roles:read:{s['id']}", "success")]]
     join = [] if s["registration_closed"] else [[R.btn("✋ أخذ دور", f"roles:join:{s['id']}")]]
     if s["status"] == "paused":
         return "\u200f📶 <b>توقفت الحصة قليلًا.</b> حين تعود، اضغطي الزر الأخضر عند بدء قراءتك.", read + join
     rows = waiting(db, s["id"])
-    if s["phase"] == "wrap":
-        names = [f"\u200f🌹 {_who(e)}" for e in rows if int(e["user_id"]) > 0]
-        text = "\u200f📋 <b>قبل نشر التقرير</b>\n\n" + ("\u200fلم تُسجَّل قراءة:\n" + "\n".join(names) + "\n\n" if names else "")
-        return text + "\u200fمن قرأت ونسيت الضغط، فلتضغط الزر.", [[R.btn("✅ قرأتُ ونسيت الضغط", f"roles:forgot:{s['id']}", "success")]]
+    end = [[R.btn("⏹ انتهت الحصة", f"roles:end:{s['id']}", "danger")]]
+    forgot = [[R.btn("✅ قرأتُ ونسيت الضغط", f"roles:forgot:{s['id']}", "success" if s["phase"] == "ended" else None)]]
+    if s["phase"] in ("wrap", "ended"):
+        names = "\n".join(f"\u200f🌹 {_who(e)}" for e in rows if int(e["user_id"]) > 0)
+        text = ("\u200f📋 <b>قبل نشر التقرير</b>" if s["phase"] == "ended" else "\u200f🌸 <b>هل انتهت الحصة؟</b>") + (f"\n\n\u200fلم تُسجَّل قراءة:\n{names}" if names else "")
+        text += "\n\n\u200fمن قرأت ونسيت الضغط، فلتضغط «قرأتُ ونسيت الضغط»."
+        return text, forgot if s["phase"] == "ended" else read + forgot + end
     cur = R.current_entry(db, s["id"])
+    if not rows and has_read(db, s["id"]):               # قرأ كل من في اللائحة
+        head = f"\u200f🎙️ تقرأ الآن: <b>{_who(cur, False)}</b>\n\n\u200f🌸 لا أحد بعدها في اللائحة." if cur else "\u200f🌸 انتهت لائحة الأدوار."
+        return head + "\n\u200f👑 معلمتنا الفاضلة، إن انتهت الحصة فاضغطي الزر الأحمر.", join + end
+    late = end if s["nudges"] and has_read(db, s["id"]) else []
     if not cur:
+        if has_read(db, s["id"]):
+            return f"\u200f⏭ التالية: <b>{_who(rows[0])}</b>", read + join + late
         # السطر أسفل الزر زرٌّ بلا لون يؤدي الوظيفة نفسها: لا يسمح تيليغرام بنص تحت الأزرار
         return "\u200fالمدرسة النافعية\n\n\u200f<b>قبل أن تبدئي القراءة</b>", [*read, [R.btn("ضغطة واحدة لتوثيق قراءتكِ", f"roles:read:{s['id']}")], *join]
-    return f"\u200f🎙️ تقرأ الآن: <b>{_who(cur, False)}</b>" + (f"\n\n\u200f⏭ التالية: <b>{_who(rows[0])}</b>" if rows else ""), read + join
+    return f"\u200f🎙️ تقرأ الآن: <b>{_who(cur, False)}</b>\n\n\u200f⏭ التالية: <b>{_who(rows[0])}</b>", read + join + late
 
 
 async def call_current(ctx, sid):
@@ -290,7 +302,7 @@ async def call_current(ctx, sid):
         if not s or not s["auto"] or s["status"] != "running" or s["phase"]:
             return
         cur = R.current_entry(db, sid)
-        db.execute("UPDATE sessions SET called_entry=?,phase=?,phase_at=? WHERE id=?",
+        db.execute("UPDATE sessions SET called_entry=?,phase=?,phase_at=?,nudges=0 WHERE id=?",
                    (cur["id"] if cur else None, "reading" if cur else "wait", R.now_iso(), sid))
         db.commit()
     try:
@@ -414,7 +426,8 @@ async def student_action(update, context, action, sid, arg):
     if action in OLD_ACTIONS:
         raise R._Early("تغيّر هذا الزر. حين تبدئين القراءة اضغطي «أقرأ الآن» في آخر رسالة.")
     teacher = action != "leave" and await is_lesson_teacher(sid, uid)
-    shown = None
+    staff = action == "end" and (teacher or uid in R.ADMIN_IDS or await R.is_chat_admin(context.bot, q.message.chat.id, uid))
+    shown = over = None
     with closing(R.db_connect()) as db:
         db.execute("BEGIN IMMEDIATE")
         s = _session(db, sid)
@@ -432,6 +445,21 @@ async def student_action(update, context, action, sid, arg):
             if me["status"] == "current":
                 reset_call(db, sid)
             answer = "أُلغي دورك. إن غيّرتِ رأيك فاضغطي «أخذ دور» من جديد."
+        elif action == "end":
+            if s["status"] != "running" or not has_read(db, sid):
+                raise R._Early("لم تُسجَّل أي قراءة بعد.")
+            if not (staff or R.is_topic_staff(db, s["chat_id"], s["thread_id"], uid)):
+                if not me or me["status"] not in ("waiting", "current", "done"):
+                    raise R._Early("هذا الزر للمعلمة.")
+                db.execute("INSERT OR IGNORE INTO auto_votes(session_id,user_id) VALUES(?,?)", (sid, uid))
+                if db.execute("SELECT COUNT(*) FROM auto_votes WHERE session_id=?", (sid,)).fetchone()[0] < 2:
+                    db.commit()
+                    raise R._Early("هذا الزر للمعلمة. إن انتهت الحصة فعلًا، فضغطة طالبة أخرى تنهيها.")
+            over = "ended" if s["phase"] not in ("wrap", "ended") and any(int(e["user_id"]) > 0 for e in waiting(db, sid)) else "finish"
+            if over == "ended":                          # لم تُعرض أسماء من لم تُسجَّل قراءتهن بعد: لهن مهلة قبل التقرير
+                db.execute("UPDATE entries SET status='done' WHERE session_id=? AND status='current'", (sid,))
+                db.execute("UPDATE sessions SET phase='ended',phase_at=?,called_entry=NULL WHERE id=?", (R.now_iso(), sid))
+            answer = "انتهت الحصة، بارك الله فيكِ."
         else:
             if teacher:
                 raise R._Early("هذا الزر للطالبات، بارك الله فيكِ.")
@@ -440,7 +468,7 @@ async def student_action(update, context, action, sid, arg):
             if not me or me["status"] != "waiting":      # ليست في اللائحة: لم تأخذ دورًا، أو ألغته
                 raise R._Early("التسجيل مغلق، واسمك ليس في اللائحة." if s["registration_closed"] else
                                "خذي دورك أولًا: اضغطي «✋ أخذ دور»، ثم اضغطي «أقرأ الآن» حين يأتي دورك.")
-            if s["phase"] == "wrap":                     # من ضغطت «أقرأ الآن» في رسالة سابقة تُسجَّل كذلك
+            if action == "forgot" and s["phase"] in ("wrap", "ended") or s["phase"] == "ended":
                 shown = record(db, s, me, user, "done", 1)
                 db.execute("UPDATE sessions SET phase_at=? WHERE id=?", (R.now_iso(), sid))
             else:
@@ -456,6 +484,13 @@ async def student_action(update, context, action, sid, arg):
         db.commit()
     await R.safe_answer(q, answer, action == "leave")
     R.schedule_push(sid)
+    if over:
+        try:
+            await (publish if over == "ended" else finish)(context, sid)
+        except TelegramError:
+            R.log.exception("تعذر إرسال رسالة نهاية الحصة")
+        R.request_refresh(context, sid)
+        return
     if shown:
         try:                                             # من قرأت فهي من طالبات الحصة؛ لا يؤثر فيه أي عطل
             import students_module
@@ -494,13 +529,20 @@ async def tick_session(ctx, sid, now):
             await finish(ctx, sid, "cut")
     elif not s["phase"]:
         await call_current(ctx, sid)
-    elif s["phase"] == "wrap":
-        if waited >= c["close"]:
+    elif s["phase"] in ("wrap", "ended"):
+        if waited >= (c["end"] if s["phase"] == "wrap" else ENDED_WAIT):
             await finish(ctx, sid)
     elif s["phase"] == "wait" and not started:
         if waited >= (CLOSE_LATE if s["auto_start"] else CLOSE_MANUAL):
             await _close_quietly(ctx, sid)
-    elif waited >= c["nudge"] + (c["close"] if rows else 0):
+    elif not rows and waited >= c["nudge"] + c["end"]:      # قرأ كل من في اللائحة ولم يُضغط «انتهت الحصة»
+        await finish(ctx, sid)
+    elif rows and c["nudge"] <= waited < c["nudge"] + c["end"]:
+        if not s["nudges"]:                              # قد تكون القارئة لم تنته: لا يتغير شيء إلا ظهور زر «انتهت الحصة»
+            with closing(R.db_connect()) as db:
+                db.execute("UPDATE sessions SET nudges=1 WHERE id=? AND phase=? AND phase_at=?", (sid, s["phase"], s["phase_at"])); db.commit()
+            R.request_refresh(ctx, sid)
+    elif waited >= c["nudge"] + c["end"]:
         with closing(R.db_connect()) as db:
             db.execute("BEGIN IMMEDIATE")
             n = db.execute("UPDATE sessions SET phase='wrap',phase_at=?,called_entry=NULL WHERE id=? AND status='running' AND phase=? AND phase_at=?",
