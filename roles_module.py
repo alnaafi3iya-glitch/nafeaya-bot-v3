@@ -1743,7 +1743,7 @@ def register_roles(application, *, group=0):
     from telegram.ext import MessageHandler                 # في مجموعة مستقلة (-2) كي لا يحجب غيره
     application.add_handler(MessageHandler(groups_only & ~filters.StatusUpdate.ALL, _auto().on_group_message, block=False), group=-2)
     application.add_handler(
-        CallbackQueryHandler(callback, pattern=r"^roles:[a-z]+:[0-9]+(:-?[0-9]+)?$"),
+        CallbackQueryHandler(callback, pattern=r"^roles:[a-z]+:[0-9]+(:-?[0-9]+(-[a-z]+)?)?$"),        # مثل roles:eds:7:41-partial
         group=group,
     )
     application.bot_data["roles_registered"] = True
