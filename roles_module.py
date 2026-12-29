@@ -186,7 +186,8 @@ def init_db():
         if not had_reg_column:                              # قبل هذا الإصدار كان بدء الأدوار يعني إغلاق التسجيل
             db.execute("UPDATE sessions SET registration_closed=1 WHERE status IN ('running','paused','review','finished')")
         add_column(db, "entries", "queue_type TEXT NOT NULL DEFAULT 'main'")
-        add_column(db, "entries", "misses INTEGER NOT NULL DEFAULT 0")               # نداءات بلا جواب (الإدارة الآلية)
+        add_column(db, "entries", "misses INTEGER NOT NULL DEFAULT 0")               # قرأت من بعدها قبلها (الإدارة الآلية)
+        add_column(db, "entries", "late INTEGER NOT NULL DEFAULT 0")                 # سجّلت قراءتها بزر «قرأتُ ونسيت الضغط»
         for definition in ("auto INTEGER NOT NULL DEFAULT 0", "auto_start TEXT", "auto_cfg TEXT", "phase TEXT NOT NULL DEFAULT ''",
                            "phase_at TEXT", "nudges INTEGER NOT NULL DEFAULT 0", "called_entry INTEGER", "call_message_id INTEGER",
                            "stop_reason TEXT NOT NULL DEFAULT ''",
@@ -749,6 +750,8 @@ async def _refresh_now(context, sid):
     common = dict(chat_id=s["chat_id"], parse_mode=ParseMode.HTML)
     if s["message_id"]:
         await edit_message_safe(context.bot, message_id=s["message_id"], text=student, reply_markup=sk, **common)
+    if s["auto"]:
+        await _auto().refresh_call(context, sid)
     if s["management_message_id"]:
         await edit_message_safe(context.bot, message_id=s["management_message_id"], text=manager, reply_markup=mk, **common)
 
@@ -1037,7 +1040,7 @@ async def open_command(update, context):
 
 
 async def offer_start(bot, sid):
-    """زر «أنا مستعدة» للجلسات التي يديرها البوت: يظهر في موعد الحصة لا قبله."""
+    """زر «أقرأ الآن» للجلسات التي يديرها البوت: يظهر في موعد الحصة لا قبله."""
     with closing(db_connect()) as db:
         auto = db.execute("SELECT auto FROM sessions WHERE id=?", (sid,)).fetchone()["auto"]
     if auto:
@@ -1116,8 +1119,8 @@ def current_entry(db, sid):
 
 def advance(db, sid):
     current = current_entry(db, sid)
-    if current:
-        return current
+    if current or db.execute("SELECT auto FROM sessions WHERE id=?", (sid,)).fetchone()["auto"]:
+        return current                                     # في حصص البوت لا قارئة إلا من ضغطت «أقرأ الآن»
     row = db.execute(
         "SELECT * FROM entries WHERE session_id=? AND queue_type='main' AND status='waiting' ORDER BY position LIMIT 1",
         (sid,)).fetchone()
@@ -1302,6 +1305,7 @@ def apply_manager_action(db, s, action, expect_user=None, arg=""):
     elif action == "stop":
         if s["status"] == "finished":
             raise _Early("انتهت الحصة.")
+        db.execute("UPDATE entries SET status='done' WHERE session_id=? AND status='current'", (sid,))
         db.execute("UPDATE sessions SET status='finished',ended_at=?,stop_reason='teacher',phase='' WHERE id=?", (now_iso(), sid))
         answer = "انتهت الحصة، وسيُنشر التقرير."
     elif action == "limitup":
@@ -1366,9 +1370,9 @@ async def _callback_impl(update, context):
             if existing and existing["status"] == "done":
                 raise _Early("أتممتِ دورك في هذه الحصة.")
             if existing and s["auto"] and s["status"] == "running" and existing["status"] == "current":   # حان دورها فضغطت «أخذ دور» سهوًا
-                raise _Early("هذا دورك الآن. اضغطي «✅ أنا حاضرة»." if s["phase"] == "calling" else "هذا دورك الآن. إن أنهيتِ قراءتك فاضغطي «أنهيت دوري».")
+                raise _Early("قراءتك مسجّلة ✅ بارك الله فيكِ.")
             if existing and existing["status"] in ("waiting", "current"):     # الغائبة تستطيع التسجيل من جديد إن حضرت متأخرة
-                raise _Early(f"أنت مسجّلة بالفعل، وترتيبك: {_auto().place_of(db, sid, q.from_user.id)}. سنناديك باسمك." if s["auto"] else "لديك دور مسجل بالفعل.")
+                raise _Early(f"أنت مسجّلة بالفعل، وترتيبك: {_auto().place_of(db, sid, q.from_user.id)}. حين تبدئين القراءة اضغطي «أقرأ الآن»." if s["auto"] else "لديك دور مسجل بالفعل.")
             main_count = db.execute(
                 "SELECT COUNT(*) FROM entries WHERE session_id=? AND queue_type='main' AND status IN ('waiting','current')",
                 (sid,)).fetchone()[0]
@@ -1399,7 +1403,7 @@ async def _callback_impl(update, context):
                 log.exception("تعذر تسجيل انتماء الطالبة من الأدوار")
             answer = "سُجل دورك في القائمة الأساسية." if queue_type == "main" else "سُجلتِ في قائمة الانتظار."
             if s["auto"]:
-                answer = f"تم تسجيلك ✅ ترتيبك: {_auto().place_of(db, sid, q.from_user.id)}.\nلا تضغطي شيئًا الآن، سنناديك باسمك."
+                answer = f"تم تسجيلك ✅ ترتيبك: {_auto().place_of(db, sid, q.from_user.id)}.\nانتظري دورك، وحين تبدئين القراءة اضغطي «أقرأ الآن»."
         elif action == "cancel":
             row = db.execute(
                 "SELECT * FROM entries WHERE session_id=? AND user_id=? AND status IN ('waiting','current')",
@@ -1466,12 +1470,23 @@ async def _callback_impl(update, context):
             log.exception("تعذر سؤال الطالبة عن اسمها العربي")
 
 
+def _mark_kind(r):
+    """علامة الطالبة في تقرير حصة يديرها البوت."""
+    if r["status"] == "done":
+        return "☑️" if r["late"] else "✅"
+    if r["status"] in ("waiting", "current"):
+        return "✍️" if int(r["user_id"]) < 0 else "⌛"
+    return {"absent": "❌", "excused": "♻️", "cancelled": "↩️"}[r["status"]]
+
+
 def report_text(db, sid, preview=False):
     s = db.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
     rows = db.execute("SELECT * FROM entries WHERE session_id=? ORDER BY registered_at,id", (sid,)).fetchall()
-    pending = "لم يصلها الدور" if s["auto"] else "لم يُحسم دورها"
-    marks = [({"done"}, "✅", "أتمّت دورها"), ({"absent"}, "❌", "غائبة عند النداء"), ({"excused"}, "♻️", "معتذرة"),
-             ({"cancelled"}, "↩️", "ألغت دورها"), ({"waiting", "current"}, "⌛", pending)]
+    pending = "لم تُسجَّل قراءتها" if s["auto"] else "لم يُحسم دورها"
+    marks = [({"done"}, "✅", "قرأت" if s["auto"] else "أتمّت دورها"), ({"done"}, "☑️", "سجّلت قراءتها قبل التقرير"), ({"absent"}, "❌", "غائبة عند النداء"), ({"excused"}, "♻️", "معتذرة"),
+             ({"cancelled"}, "↩️", "ألغت دورها"), ({"waiting"}, "✍️", "أُضيفت بالاسم، ولا حساب لها تضغط به"), ({"waiting", "current"}, "⌛", pending)]
+    if not s["auto"]:
+        marks = [m for m in marks if m[1] not in ("☑️", "✍️")]
     started = datetime.fromisoformat(s["created_at"]).astimezone(TZ)
     heading = "🔎 <b>معاينة تقرير الحصة</b>" if preview else "📋 <b>التقرير النهائي للحصة</b>"
     parts = [
@@ -1489,7 +1504,7 @@ def report_text(db, sid, preview=False):
         parts.append(f"ℹ️ {_auto().END_NOTE.get(s['stop_reason'], '')}")
     names, key = [], []                     # لائحة واحدة أمام كل اسم علامته، ثم مفتاح لما ظهر فيها من العلامات فقط
     for statuses, mark, label in marks:
-        chosen = [r for r in rows if r["status"] in statuses]
+        chosen = [r for r in rows if r["status"] in statuses and (not s["auto"] or _mark_kind(r) == mark)]
         names += [f"<b>{html.escape(r['display_name'])}</b> {mark}" for r in chosen]
         if chosen:
             key.append(f"\u200f{mark} {label}")

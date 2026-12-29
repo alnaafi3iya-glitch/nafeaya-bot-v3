@@ -1,9 +1,9 @@
-"""الإدارة الآلية للأدوار: ينادي البوت الطالبات بالترتيب دون ضغط من المعلمة.
+"""الإدارة الآلية للأدوار بضغطة واحدة: تضغط الطالبة «أقرأ الآن» حين تبدأ القراءة، ولا يُطلب منها غير ذلك.
 
-مفعّلة في كل الجلسات، ومُددها من اللوحة (صفحة تشغيل الأدوار). البوت لا يسمع التلاوة، فيعتمد على زرين: «أنا حاضرة» و«أنهيت دوري».
-الحالة كلها محفوظة في قاعدة الأدوار، فلا تضيع بإعادة تشغيل البوت.
+البوت لا يسمع التلاوة: ضغطة القارئة تثبت حضورها وتُغلق دور من قبلها. «أخذ دور» شرط لها: من ليست في اللائحة لا تُسجَّل قراءتها.
+لا يُنقل دور ولا تُحسب غائبة بمهلة. وقبل التقرير فرصة لمن قرأت ونسيت الضغط. المُدد من اللوحة، والحالة كلها محفوظة في القاعدة.
 
-المراحل (sessions.phase): calling نداء ينتظر الحضور | reading تقرأ | idle انتهت اللائحة | paused توقف مؤقت.
+المراحل (sessions.phase): "" تُنشر الرسالة | wait لا قارئة الآن | reading تقرأ | wrap سؤال من نسيت قبل التقرير | paused توقف مؤقت.
 """
 import asyncio
 import html
@@ -15,21 +15,18 @@ from datetime import datetime, timedelta
 import requests
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ParseMode
-from telegram.error import Forbidden, TelegramError
+from telegram.error import Forbidden, RetryAfter, TelegramError
 
 import roles_module as R
 
-DEFAULTS = {"present": 2, "nudge": 15, "close": 10, "pause": 15}      # بالدقائق
-EMPTY_CLOSE = 30            # حصة بدأت ولم تسجّل فيها أي طالبة: تُغلق بعد هذه المدة
-ANSWER_WAIT = 3             # سُئل «هل انتهت قراءتها؟» ولم يجب أحد: يُسجَّل دورها وتُنادى التالية
-STILL_MORE = 5              # أُجيب «ما زالت تقرأ»: يُعاد السؤال بعد هذه المدة
-SILENT_CALLS = 3            # نداءات متتالية بلا أي جواب: يتوقف النداء ويُسأل «هل ما زالت الحصة مستمرة؟»
-REMIND_AGAIN = 15          # تذكير ثانٍ للمعلمة إن مرّ هذا الوقت على الموعد ولم تبدأ
-CLOSE_LATE = 60             # لم تبدأ المعلمة بعد هذه المدة من الموعد: تُغلق اللائحة بلا تقرير ولا غياب
-ASK_EXPIRES = 120           # سؤال «هل سيكون أخذ أدوار؟» بلا جواب: يُحذف بعد هذه المدة من بداية المجلس
+DEFAULTS = {"nudge": 15, "close": 10, "pause": 15}      # بالدقائق: القراءة المعتادة، ومهلة من نسيت قبل التقرير، وأقصى توقف
+CLOSE_LATE = 60             # لم تقرأ أي طالبة خلال هذه المدة من الموعد: تُغلق اللائحة بلا تقرير
 CLOSE_MANUAL = 180          # والمثل لجلسة فُتحت بـ /roles_open ولا موعد لها
+JUST_STARTED = 2            # ضغطة طالبة أخرى خلال هذه المدة من بدء القارئة سهو (كأن يضغطن معًا أول الحصة): لا تُغلق دورها
+ASK_EXPIRES = 120           # سؤال «هل سيكون أخذ أدوار؟» بلا جواب: يُحذف بعد هذه المدة من بداية المجلس
 TICK = 5.0
-STUDENT_ACTIONS = {"ready", "here", "fin", "still", "gone", "back", "over", "leave"}
+OLD_ACTIONS = {"ready", "here", "fin", "still", "gone", "back", "over"}      # أزرار رسائل نُشرت قبل هذا الإصدار
+STUDENT_ACTIONS = {"read", "forgot", "leave"} | OLD_ACTIONS
 END_NOTE = {"teacher": "أنهت المعلمة الحصة.", "cut": "توقفت الحصة ولم تُستأنف، فأُغلقت اللائحة."}
 
 
@@ -62,10 +59,6 @@ def cfg(s):
         return {**DEFAULTS, **json.loads(s["auto_cfg"] or "{}")}
     except ValueError:
         return dict(DEFAULTS)
-
-
-def minutes_ar(n):
-    return "دقيقة" if n == 1 else "دقيقتين" if n == 2 else f"{n} دقائق" if n <= 10 else f"{n} دقيقة"
 
 
 _teachers = {"at": 0.0, "map": {}}
@@ -116,19 +109,18 @@ def student_text(db, s):
     rows, c = active_rows(db, s["id"]), cfg(s)
     lines = [*R.SCHOOL_HEADER, f"\u200f🎙️ <b>أدوار {html.escape(s['course'])}</b>"]
     if s["status"] in ("open", "running", "paused") and not s["registration_closed"]:
-        lines += ["", "\u200f<b>كيف تأخذين دورك؟</b>",
-                  "\u200f1️⃣ اضغطي الزر الأخضر «أخذ دور».",
-                  "\u200f2️⃣ انتظري حتى نناديك باسمك.",
-                  "\u200f3️⃣ اضغطي «أنا حاضرة»، ثم اقرئي."]
+        lines += ["", "\u200f<b>القراءة لمن أخذت دورها</b>",
+                  "\u200f1️⃣ خذي دورك أولًا: «✋ أخذ دور».",
+                  "\u200f2️⃣ حين تبدئين القراءة: «🎙️ أقرأ الآن»."]
     lines += ["", R.STAR_DIVIDER, f"\u200f📋 <b>لائحة الأدوار ({len(rows)})</b>" if rows else "\u200f📋 لائحة الأدوار فارغة الآن.", ""]
     for i, e in enumerate(rows, 1):       # سطر فارغ بين الأسماء: قراءة أسهل على الهاتف
         now = e["status"] == "current"
-        lines += [f"\u200f{'🔔' if now else '🌹'} {i}. <b>{html.escape(e['display_name'])}</b>" + (" ← دورها الآن" if now else ""), ""]
+        lines += [f"\u200f{'🔔' if now else '🌹'} {i}. <b>{html.escape(e['display_name'])}</b>" + (" ← تقرأ الآن" if now else ""), ""]
     done = db.execute("SELECT display_name FROM entries WHERE session_id=? AND status='done' ORDER BY position", (s["id"],)).fetchall()
     if done:
-        lines += [f"\u200f✅ <b>أتممن:</b> {'، '.join(html.escape(r['display_name']) for r in done)}", ""]
+        lines += [f"\u200f✅ <b>قرأن:</b> {'، '.join(html.escape(r['display_name']) for r in done)}", ""]
     lines += [R.STAR_DIVIDER]
-    state = {"open": "يبدأ النداء حين تكون المعلمة مستعدة." + (f"\n\u200fموعد الحصة:\n{c['times']}" if c.get("times") else ""),
+    state = {"open": "تبدأ الأدوار في موعد الحصة." + (f"\n\u200fموعد الحصة:\n{c['times']}" if c.get("times") else ""),
              "running": "الأدوار جارية.", "paused": "توقفت الحصة قليلًا، انتظرن.", "finished": "انتهت الحصة، بارك الله فيكنّ."}
     if s["registration_closed"] and s["status"] in ("open", "running"):
         lines += ["\u200f🔒 أُغلق التسجيل."]
@@ -146,15 +138,6 @@ def student_keyboard(s):
 def _who(e, mention=True):
     name = html.escape(e["display_name"])
     return f'<a href="tg://user?id={int(e["user_id"])}">{name}</a>' if mention and int(e["user_id"]) > 0 else name
-
-
-def _join_rows(s, style=None):
-    """زر «أخذ دور» في رسائل النداء والقراءة ونهاية اللائحة، لا في الأسئلة ولا في التوقف: أزرارها أجوبتها وحدها. بلا لون حيث يوجد زر أخضر آخر يُطلب ضغطه."""
-    return [] if s["registration_closed"] else [[R.btn("✋ أخذ دور", f"roles:join:{s['id']}", style)]]
-
-
-def _gone_btn(sid):
-    return [R.btn("📶 انقطعت الحصة", f"roles:gone:{sid}")]          # في سؤال «هل انتهت قراءتها؟» وحده، كي لا يُفهم في كل دور أن الحصة انتهت
 
 
 # ───────────── مجالس تحتاج أدوارًا وأخرى لا ─────────────
@@ -260,12 +243,6 @@ async def retire(ctx, s):
         await _delete(ctx, s["chat_id"], s["call_message_id"])
 
 
-def _missed_line(db, s, cur):
-    """من لم تجب النداء السابق: يُذكر ذلك في النداء التالي كي تعلم أنها ستُنادى ثانية."""
-    e = db.execute("SELECT * FROM entries WHERE id=? AND status='waiting' AND misses>0", (s["call_message_entry"],)).fetchone()
-    return f"\n\n\u200f⏳ لم تجب {_who(e, False)}، وسنناديها مرة أخرى." if e and cur and e["id"] != cur["id"] else ""
-
-
 async def _strip(ctx, chat_id, message_id):
     try:
         await ctx.bot.edit_message_reply_markup(chat_id=chat_id, message_id=message_id, reply_markup=None)
@@ -274,105 +251,97 @@ async def _strip(ctx, chat_id, message_id):
 
 
 def reset_call(db, sid):
-    """يُستدعى عند كل تغيّر للدور الحالي، فيُعاد النداء مرة واحدة أيًّا كان من سبق إليه: الزر أم المؤقت."""
-    db.execute("UPDATE sessions SET called_entry=NULL,phase='',nudges=0 WHERE id=? AND auto=1", (sid,))
-    db.execute("DELETE FROM auto_votes WHERE session_id=?", (sid,))
+    """يُستدعى عند كل تغيّر للقارئة، فتُنشر الرسالة مرة واحدة أيًّا كان من سبق إليها: الزر أم المؤقت."""
+    db.execute("UPDATE sessions SET called_entry=NULL,phase='' WHERE id=? AND auto=1", (sid,))
+
+
+def waiting(db, sid):
+    """من لم تُسجَّل قراءتهن، ومن تجاوزها الدور بعد غيرها."""
+    return db.execute("SELECT * FROM entries WHERE session_id=? AND status='waiting' ORDER BY misses,queue_type,position", (sid,)).fetchall()
+
+
+def has_read(db, sid):
+    return db.execute("SELECT 1 FROM entries WHERE session_id=? AND status IN ('done','current')", (sid,)).fetchone() is not None
+
+
+def message_of(db, s):
+    """(النص، الأزرار) للرسالة الجارية: زر القراءة، وتحته «أخذ دور» لمن ليست في اللائحة."""
+    read = [[R.btn("🎙️ أقرأ الآن", f"roles:read:{s['id']}", "success")]]
+    join = [] if s["registration_closed"] else [[R.btn("✋ أخذ دور", f"roles:join:{s['id']}")]]
+    if s["status"] == "paused":
+        return "\u200f📶 <b>توقفت الحصة قليلًا.</b> حين تعود، اضغطي الزر الأخضر عند بدء قراءتك.", read + join
+    rows = waiting(db, s["id"])
+    if s["phase"] == "wrap":
+        names = [f"\u200f🌹 {_who(e)}" for e in rows if int(e["user_id"]) > 0]
+        text = "\u200f📋 <b>قبل نشر التقرير</b>\n\n" + ("\u200fلم تُسجَّل قراءة:\n" + "\n".join(names) + "\n\n" if names else "")
+        return text + "\u200fمن قرأت ونسيت الضغط، فلتضغط الزر.", [[R.btn("✅ قرأتُ ونسيت الضغط", f"roles:forgot:{s['id']}", "success")]]
+    cur = R.current_entry(db, s["id"])
+    if not cur:
+        # السطر أسفل الزر زرٌّ بلا لون يؤدي الوظيفة نفسها: لا يسمح تيليغرام بنص تحت الأزرار
+        return "\u200fالمدرسة النافعية\n\n\u200f<b>قبل أن تبدئي القراءة</b>", [*read, [R.btn("ضغطة واحدة لتوثيق قراءتكِ", f"roles:read:{s['id']}")], *join]
+    return f"\u200f🎙️ تقرأ الآن: <b>{_who(cur, False)}</b>" + (f"\n\n\u200f⏭ التالية: <b>{_who(rows[0])}</b>" if rows else ""), read + join
 
 
 async def call_current(ctx, sid):
-    """ينادي صاحبة الدور الحالي. الحجز في القاعدة يسبق الإرسال، فلا يتكرر النداء."""
+    """ينشر رسالة القراءة في آخر المحادثة ويحذف سابقتها. الحجز في القاعدة يسبق الإرسال، فلا تتكرر."""
     with closing(R.db_connect()) as db:
         db.execute("BEGIN IMMEDIATE")
         s = _session(db, sid)
-        if not s or not s["auto"] or s["status"] != "running":
+        if not s or not s["auto"] or s["status"] != "running" or s["phase"]:
             return
-        cur = R.advance(db, sid)
-        if cur and s["called_entry"] == cur["id"] and s["phase"] in ("calling", "reading") or (not cur and s["phase"] == "idle"):
-            db.commit(); return
-        manual = bool(cur) and int(cur["user_id"]) < 0           # أُضيفت بالاسم: لا حساب لها تضغط به «أنا حاضرة»
-        phase = "idle" if not cur else "reading" if manual else "calling"
-        db.execute("UPDATE sessions SET called_entry=?,phase=?,phase_at=?,nudges=0 WHERE id=?",
-                   (cur["id"] if cur else None, phase, R.now_iso(), sid))
+        cur = R.current_entry(db, sid)
+        db.execute("UPDATE sessions SET called_entry=?,phase=?,phase_at=? WHERE id=?",
+                   (cur["id"] if cur else None, "reading" if cur else "wait", R.now_iso(), sid))
         db.commit()
-        rows = active_rows(db, sid)
-        any_entry = db.execute("SELECT 1 FROM entries WHERE session_id=?", (sid,)).fetchone()
-        s = _session(db, sid)
-        missed = _missed_line(db, s, cur)
-    c = cfg(s)
     try:
-        if not cur:
-            text = (f"\u200f🌸 انتهت لائحة الأدوار.\n\u200fمن تأخرت وتريد القراءة فلتضغط «أخذ دور» خلال {minutes_ar(c['close'])}." if any_entry else
-                    "\u200f🌸 بدأت الحصة، ولم تسجّل أي طالبة بعد.\n\u200f👇 من تريد القراءة فلتضغط الزر الأخضر.")
-            await _send(ctx, s, text + "\n\n\u200f👑 معلمتنا الفاضلة\n\u200fإن انتهت الحصة فاضغطي الزر الأحمر.",
-                        _join_rows(s, "success") + [[R.btn("⏹ انتهت الحصة", f"roles:over:{sid}", "danger")]])
-        else:
-            following = next((e for e in rows if e["id"] != cur["id"]), None)
+        if cur:
             await R.send_sticker_event(ctx, s, "next")
-            if manual:
-                await _send(ctx, s, _reading_text(cur, following) + missed, _reading_rows(s, cur))
-            else:
-                second = "\n\u200f(النداء الثاني والأخير)" if cur["misses"] else ""
-                await _send(ctx, s, f"\u200f🔔 <b>حان دورك</b>{second}\n\n\u200f🌹 <b>{_who(cur)}</b> 🌹\n\n\u200f👇 اضغطي الزر الأخضر الآن.\n"
-                            f"\u200fننتظرك {minutes_ar(c['present'])}." + _next_line(following) + missed,
-                            [[R.btn("✅ أنا حاضرة", f"roles:here:{sid}:{cur['user_id']}", "success")], *_join_rows(s)])
+        await publish(ctx, sid)
     except Forbidden:
         R.log.error("مُنع البوت من الإرسال؛ أُغلقت الجلسة %s", sid)
         _close(sid, "")
     except Exception:
-        with closing(R.db_connect()) as db:              # لم يصل النداء: لا يُحتسب على الطالبة، ويُعاد في الدورة التالية
-            db.execute("UPDATE sessions SET called_entry=NULL,phase='' WHERE id=?", (sid,)); db.commit()
+        with closing(R.db_connect()) as db:              # لم تصل الرسالة: تُعاد في الدورة التالية
+            db.execute("UPDATE sessions SET phase='' WHERE id=? AND phase IN ('reading','wait')", (sid,)); db.commit()
         raise
 
 
-def _next_line(e):
-    return f"\n\n\u200fتستعد بعدها: {html.escape(e['display_name'])}" if e else ""
+async def publish(ctx, sid):
+    with closing(R.db_connect()) as db:
+        s = _session(db, sid)
+        text, rows = message_of(db, s)
+    await _send(ctx, s, text, rows)
 
 
-def _reading_text(cur, following):
-    how = ("بعد أن تنهي قراءتها، اضغطي عنها الزر الأزرق." if int(cur["user_id"]) < 0 else "بعد أن تنهي قراءتك، اضغطي الزر الأزرق.")
-    return f"\u200f🎙️ تقرأ الآن\n\n\u200f🌹 <b>{_who(cur, False)}</b> 🌹\n\n\u200f👇 {how}" + _next_line(following)
+async def refresh_call(ctx, sid):
+    """يحدّث اسم التالية (أو من لم تُسجَّل قراءتهن) في الرسالة نفسها حين تتغير اللائحة."""
+    with closing(R.db_connect()) as db:
+        s = _session(db, sid)
+        if not s["auto"] or not s["call_message_id"] or not (s["status"] == "paused" or s["status"] == "running" and s["phase"]):
+            return
+        text, rows = message_of(db, s)
+    try:
+        await R.edit_message_safe(ctx.bot, chat_id=s["chat_id"], message_id=s["call_message_id"], text=text,
+                                  parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(rows))
+    except RetryAfter:
+        raise
+    except TelegramError:
+        pass                                            # حلّت محلها رسالة أحدث
 
 
-def _reading_rows(s, cur):
-    label = "🏁 انتهت قراءتها" if int(cur["user_id"]) < 0 else "🏁 أنهيت دوري"
-    return [[R.btn(label, f"roles:fin:{s['id']}:{cur['user_id']}", "primary")], *_join_rows(s)]
-
-
-def ready_stage(s, now=None):
-    """0 قبل الموعد (لا تظهر رسالة المعلمة)، 1 عند الموعد، 2 بعد مدة التذكير الثاني."""
-    late = ((now or datetime.now(R.TZ)) - datetime.fromisoformat(s["auto_start"])).total_seconds() / 60
-    return 2 if late >= REMIND_AGAIN else 1 if late >= 0 else 0
+def is_due(s, now=None):
+    return not s["auto_start"] or (now or datetime.now(R.TZ)) >= datetime.fromisoformat(s["auto_start"])
 
 
 async def offer_ready(ctx, sid):
-    """عند فتح التسجيل: قبل الموعد لا شيء، والمؤقت يرسل الزر عند الموعد. وما لا موعد له يظهر زره فورًا."""
+    """عند فتح التسجيل: ما حان موعده أو لا موعد له يظهر زره فورًا، وغيره يظهر عند الموعد من المؤقت. لا يُطلب من المعلمة شيء."""
     with closing(R.db_connect()) as db:
+        db.execute("BEGIN IMMEDIATE")
         s = _session(db, sid)
-    stage = ready_stage(s) if s["auto_start"] else 0
-    if stage or not s["auto_start"]:
-        await ready_message(ctx, sid, stage)
-
-
-async def ready_message(ctx, sid, stage=0):
-    """رسالة المعلمة الوحيدة، بزر واحد. تُحذف سابقتها فلا تبقى إلا واحدة، وتُحذف كلها عند البدء."""
-    with closing(R.db_connect()) as db:
-        s = _session(db, sid)
-    if s["status"] != "open":
-        return
-    await load_teachers()
-    ids = teacher_ids(s)
-    title = "معلمتنا الفاضلة"
-    if stage and ids:                    # إشعار باسمها عند الموعد
-        title = f'<a href="tg://user?id={ids[0]}">{title}</a>'
-    head = {0: "", 1: "\u200f⏰ حان موعد الحصة.\n\n"}.get(stage, "\u200f⏰ ما زلنا ننتظر بدء الحصة.\n\n")
-    msg = await ctx.bot.send_message(
-        s["chat_id"], f"{head}\u200f👑 <b>{title}</b>\n\n\u200fحين تستعدين اضغطي هذا الزر، فينادي البوت الطالبات بالترتيب.",
-        parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup([[R.btn("▶️ أنا مستعدة، ابدأ النداء", f"roles:ready:{sid}", "primary")], *_join_rows(s, "success")]),
-        **R.session_scope(s))
-    with closing(R.db_connect()) as db:
-        db.execute("UPDATE sessions SET ready_message_id=?,ready_stage=? WHERE id=?", (msg.message_id, stage, sid)); db.commit()
-    if s["ready_message_id"]:
-        await _delete(ctx, s["chat_id"], s["ready_message_id"])
+        if s["status"] == "open" and is_due(s):
+            R.apply_manager_action(db, s, "start")
+            R.schedule_push(sid); R.request_refresh(ctx, sid)
+    await call_current(ctx, sid)
 
 
 async def _delete(ctx, chat_id, message_id):
@@ -391,28 +360,11 @@ async def clear_ready(ctx, sid):
     await _delete(ctx, s["chat_id"], s["ready_message_id"])
 
 
-def all_silent(db, sid, streak):
-    """لا جواب من أحد: ثلاثة نداءات متتالية، أو نودي على كل من في اللائحة (اثنتين فأكثر) فلم تجب واحدة."""
-    rows = active_rows(db, sid)
-    return bool(rows) and (streak >= SILENT_CALLS or streak >= 2 and len(rows) >= 2 and all(e["misses"] for e in rows))
-
-
-async def silence_question(ctx, sid):
-    with closing(R.db_connect()) as db:
-        s = _session(db, sid)
-    if s["status"] == "paused":
-        await _send(ctx, s, f"\u200f🌸 <b>هل ما زالت الحصة مستمرة؟</b>\n\n\u200fنادينا الطالبات ولم يصلنا جواب، فتوقف النداء مؤقتًا. أدواركنّ محفوظة.\n\n"
-                    f"\u200fإن لم يصل جواب خلال {minutes_ar(cfg(s)['pause'])} أنهى البوت الحصة ونشر التقرير.",
-                    [[R.btn("✅ نعم، مستمرة", f"roles:back:{sid}", "success")], [R.btn("⏹ لا، انتهت الحصة", f"roles:over:{sid}", "danger")]])
-
-
 async def pause_notice(ctx, sid):
     with closing(R.db_connect()) as db:
         s = _session(db, sid)
     if s["status"] == "paused":
-        await _send(ctx, s, f"\u200f📶 <b>توقفت الحصة قليلًا.</b>\n\u200fانتظرن من فضلكنّ، فأدواركنّ محفوظة.\n\n"
-                    f"\u200fإن لم تُستأنف الحصة خلال {minutes_ar(cfg(s)['pause'])} أنهاها البوت ونشر التقرير.",
-                    [[R.btn("▶️ عادت الحصة", f"roles:back:{sid}", "success")], [R.btn("⏹ انتهت الحصة", f"roles:over:{sid}", "danger")]])
+        await publish(ctx, sid)
 
 
 async def after_finish(ctx, sid):
@@ -428,6 +380,7 @@ async def after_finish(ctx, sid):
 def _close(sid, reason):
     with closing(R.db_connect()) as db:
         db.execute("BEGIN IMMEDIATE")
+        db.execute("UPDATE entries SET status='done' WHERE session_id=? AND status='current'", (sid,))
         n = db.execute("UPDATE sessions SET status='finished',ended_at=?,stop_reason=?,phase='' WHERE id=? AND status<>'finished'",
                        (R.now_iso(), reason, sid)).rowcount
         db.commit()
@@ -442,20 +395,26 @@ async def finish(ctx, sid, reason=""):
 
 
 # ───────────── أزرار الطالبات ─────────────
-def _vote(db, sid, uid):
-    """يسجّل بلاغ طالبة، ويعيد True إن اتفقت عليه طالبتان (أو الوحيدة المسجّلة)؛ فلا تكفي ضغطة خاطئة."""
-    db.execute("INSERT OR IGNORE INTO auto_votes(session_id,user_id) VALUES(?,?)", (sid, uid))
-    votes = db.execute("SELECT COUNT(*) FROM auto_votes WHERE session_id=?", (sid,)).fetchone()[0]
-    size = db.execute("SELECT COUNT(*) FROM entries WHERE session_id=? AND user_id>0 AND status IN ('waiting','current','done')",
-                      (sid,)).fetchone()[0]
-    return votes >= min(2, size)
+def record(db, s, me, user, status, late=0):
+    """يثبت قراءة طالبة في اللائحة، ولو كانت في قائمة الانتظار أو قرأت قبل ترتيبها."""
+    sid, shown = s["id"], R._names().name_of(db, user)
+    if status == "current":                              # من قبلها في اللائحة ولم تقرأ: لا تبقى «التالية» دائمًا
+        db.execute("UPDATE entries SET misses=misses+1 WHERE session_id=? AND status='waiting' AND queue_type=? AND position<? AND misses=0",
+                   (sid, me["queue_type"], me["position"]))
+    db.execute("UPDATE entries SET status=?,display_name=?,username=?,queue_type='main',late=? WHERE id=?", (status, shown, user.username, late, me["id"]))
+    if not db.execute("SELECT 1 FROM entries WHERE session_id=? AND status='waiting' AND misses=0", (sid,)).fetchone():
+        db.execute("UPDATE entries SET misses=0 WHERE session_id=? AND status='waiting'", (sid,))      # عاد الدور إليهن، فلا تسبقهن من تسجّل بعدهن
+    R.promote_waitlist(db, sid)
+    return shown
 
 
 async def student_action(update, context, action, sid, arg):
     q = update.callback_query
-    uid = q.from_user.id
-    manager = uid in R.ADMIN_IDS or await R.is_chat_admin(context.bot, q.message.chat.id, uid) or await is_lesson_teacher(sid, uid)
-    then, alert = None, True
+    user, uid = q.from_user, q.from_user.id
+    if action in OLD_ACTIONS:
+        raise R._Early("تغيّر هذا الزر. حين تبدئين القراءة اضغطي «أقرأ الآن» في آخر رسالة.")
+    teacher = action != "leave" and await is_lesson_teacher(sid, uid)
+    shown = None
     with closing(R.db_connect()) as db:
         db.execute("BEGIN IMMEDIATE")
         s = _session(db, sid)
@@ -464,169 +423,109 @@ async def student_action(update, context, action, sid, arg):
         if s["status"] not in ("open", "running", "paused"):
             raise R._Early("انتهت الحصة، بارك الله فيكِ.")
         me = db.execute("SELECT * FROM entries WHERE session_id=? AND user_id=?", (sid, uid)).fetchone()
-        known = manager or bool(me and me["status"] in ("waiting", "current", "done"))
         cur = R.current_entry(db, sid)
-        if action == "ready":
-            if s["status"] != "open":
-                raise R._Early("بدأت الأدوار بالفعل.")
-            due = not s["auto_start"] or datetime.now(R.TZ) >= datetime.fromisoformat(s["auto_start"])
-            if not manager and not (due and me and me["status"] == "waiting"):
-                raise R._Early("هذا الزر للمعلمة. لأخذ دور اضغطي الزر الأخضر «أخذ دور».")
-            if manager or _vote(db, sid, uid):          # معلمة لا يعرفها البوت أو لا تستطيع الضغط: تكفي طالبتان بعد الموعد
-                R.apply_manager_action(db, s, "start")
-                then, answer = "call", "بدأ النداء، بارك الله فيكِ."
-            else:
-                answer = "هذا الزر للمعلمة. إن كانت الحصة قد بدأت فعلًا، فضغطة طالبة أخرى تبدأ النداء."
-        elif action == "leave":
+        if action == "leave":
             if not me or me["status"] not in ("waiting", "current"):
                 raise R._Early("ليس لك دور مسجّل.")
             db.execute("UPDATE entries SET status=? WHERE id=?", ("cancelled" if s["status"] == "open" else "excused", me["id"]))
             R.promote_waitlist(db, sid)
             if me["status"] == "current":
                 reset_call(db, sid)
-                then = "call" if s["status"] == "running" else None
             answer = "أُلغي دورك. إن غيّرتِ رأيك فاضغطي «أخذ دور» من جديد."
-        elif action == "gone":
-            if s["status"] != "running":
-                raise R._Early("الحصة متوقفة بالفعل، انتظري قليلًا.")
-            if not known:
-                raise R._Early("هذا الزر للمسجّلات في الأدوار.")
-            if manager or _vote(db, sid, uid):
-                R.apply_manager_action(db, s, "hold")
-                then, answer = "pause", "توقفت الحصة مؤقتًا، ودورك محفوظ."
+        else:
+            if teacher:
+                raise R._Early("هذا الزر للطالبات، بارك الله فيكِ.")
+            if me and me["status"] in ("current", "done"):
+                raise R._Early("قراءتك مسجّلة ✅ بارك الله فيكِ.")
+            if not me or me["status"] != "waiting":      # ليست في اللائحة: لم تأخذ دورًا، أو ألغته
+                raise R._Early("التسجيل مغلق، واسمك ليس في اللائحة." if s["registration_closed"] else
+                               "خذي دورك أولًا: اضغطي «✋ أخذ دور»، ثم اضغطي «أقرأ الآن» حين يأتي دورك.")
+            if s["phase"] == "wrap":                     # من ضغطت «أقرأ الآن» في رسالة سابقة تُسجَّل كذلك
+                shown = record(db, s, me, user, "done", 1)
+                db.execute("UPDATE sessions SET phase_at=? WHERE id=?", (R.now_iso(), sid))
             else:
-                answer = "وصلت ملاحظتك. إن ضغطت طالبة أخرى الزر نفسه توقفت الحصة مؤقتًا."
-        elif action == "over" and s["status"] == "running" and s["phase"] == "idle" and not cur:
-            if not manager:                              # لا حاجة إلى بديل عنها: يغلقها البوت وحده بعد دقائق
-                raise R._Early("هذا الزر للمعلمة فقط. لأخذ دور اضغطي الزر الأخضر «أخذ دور».")
-            then, answer = "end", "انتهت الحصة، بارك الله فيكِ."
-        elif action == "over":
-            if s["status"] != "paused":
-                raise R._Early("الحصة مستمرة.")
-            if not known:
-                raise R._Early("هذا الزر للمسجّلات في الأدوار.")
-            if manager or _vote(db, sid, uid):
-                then, answer = "over", "انتهت الحصة، بارك الله فيكنّ."
-            else:
-                answer = "وصلت ملاحظتك. إن ضغطت طالبة أخرى الزر نفسه انتهت الحصة ونُشر التقرير."
-        elif action == "back":
-            if s["status"] != "paused":
-                raise R._Early("الحصة مستمرة.")
-            if not known:
-                raise R._Early("هذا الزر للمسجّلات في الأدوار.")
-            R.apply_manager_action(db, s, "resume")
-            then, answer = "call", "تستمر الحصة الآن."
-        else:                                            # here | fin | still: تخص صاحبة الدور
-            if s["status"] == "paused":
-                raise R._Early("الحصة متوقفة مؤقتًا، انتظري قليلًا.")
-            if not cur or str(cur["user_id"]) != arg or cur["id"] != s["called_entry"]:
-                place = place_of(db, sid, uid)
-                raise R._Early(f"هذا الزر لدور مضى. ترتيبك الآن: {place}، وسنناديك باسمك." if place else "هذا الزر لدور مضى.")
-            helper = known and (int(cur["user_id"]) < 0 or s["nudges"] > 0)      # بعد التذكير يكفي أن تجيب إحدى المسجّلات
-            if uid != cur["user_id"] and not (manager or (action != "here" and helper)):
-                place = place_of(db, sid, uid)
-                raise R._Early(f"هذا الزر لـ«{cur['display_name'][:40]}» الآن. " + (f"ترتيبك: {place}، وسنناديك باسمك." if place else
-                               "لأخذ دور اضغطي الزر الأخضر «أخذ دور» في رسالة التسجيل."))
-            db.execute("UPDATE sessions SET silent=0 WHERE id=?", (sid,))
-            if action == "fin":
-                R.apply_manager_action(db, s, "done")
-                then, answer = "call", "بارك الله فيكِ، سُجّل دورك." if uid == cur["user_id"] else "تم."
-            else:
-                if action == "here" and s["phase"] == "reading":
-                    raise R._Early("سُجّل حضورك. اقرئي، ثم اضغطي «أنهيت دوري».")
-                back = 0 if action == "here" else max(0, cfg(s)["nudge"] - STILL_MORE)
-                db.execute("UPDATE sessions SET phase='reading',phase_at=?,nudges=0,silent=0 WHERE id=?",
-                           ((datetime.now(R.TZ) - timedelta(minutes=back)).isoformat(), sid))
-                then, answer = "read", "تفضلي بالقراءة. بعدها اضغطي الزر الأزرق «أنهيت دوري»." if action == "here" else "حسنًا، ننتظر."
+                if cur and s["status"] == "running" and s["phase"] == "reading" and _waited(s) < JUST_STARTED:
+                    raise R._Early(f"بدأت «{cur['display_name'][:40]}» القراءة قبل قليل.\nاضغطي الزر حين تبدئين أنتِ القراءة.")
+                if cur:
+                    db.execute("UPDATE entries SET status='done' WHERE id=?", (cur["id"],))
+                    db.execute("INSERT INTO undo_log(session_id,entry_id,status) VALUES(?,?,'done')", (sid, cur["id"]))
+                shown = record(db, s, me, user, "current")
+                db.execute("UPDATE sessions SET status='running' WHERE id=?", (sid,))
+                reset_call(db, sid)
+            answer = "سُجّلت قراءتك ✅ بارك الله فيكِ."
         db.commit()
-        following = next((e for e in active_rows(db, sid) if not cur or e["id"] != cur["id"]), None)
-    await R.safe_answer(q, answer, alert)
+    await R.safe_answer(q, answer, action == "leave")
     R.schedule_push(sid)
-    R.request_refresh(context, sid)
+    if shown:
+        try:                                             # من قرأت فهي من طالبات الحصة؛ لا يؤثر فيه أي عطل
+            import students_module
+            students_module.add_member(s["course"], uid, shown, user.username, "roles")
+        except Exception:
+            R.log.exception("تعذر تسجيل انتماء الطالبة من الأدوار")
     try:
-        if then == "read":
-            await R.edit_message_safe(context.bot, chat_id=s["chat_id"], message_id=q.message.message_id, text=_reading_text(cur, following),
-                                      parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(_reading_rows(s, cur)))
-        elif then == "call":
-            await clear_ready(context, sid)
-            await call_current(context, sid)
-        elif then == "pause":
-            await pause_notice(context, sid)
-        elif then == "over":
-            await finish(context, sid, "teacher" if manager else "cut")
-        elif then == "end":                              # اكتملت اللائحة: نهاية عادية لا قطع للحصة
-            await finish(context, sid)
+        await call_current(context, sid)
     except TelegramError:
         R.log.exception("تعذر إرسال رسالة الأدوار؛ يعيدها المؤقت")
+    R.request_refresh(context, sid)
+    if shown:
+        try:
+            await R._names().ask_if_needed(context, sid, user)
+        except TelegramError:
+            R.log.exception("تعذر سؤال الطالبة عن اسمها العربي")
 
 
 # ───────────── المؤقت ─────────────
+def _waited(s, now=None):
+    return ((now or datetime.now(R.TZ)) - datetime.fromisoformat(s["phase_at"])).total_seconds() / 60 if s["phase_at"] else 0
+
+
 async def tick_session(ctx, sid, now):
     with closing(R.db_connect()) as db:
         s = _session(db, sid)
-        cur = R.current_entry(db, sid)
-        any_entry = db.execute("SELECT 1 FROM entries WHERE session_id=?", (sid,)).fetchone()
-    c = cfg(s)
-    waited = (now - datetime.fromisoformat(s["phase_at"])).total_seconds() / 60 if s["phase_at"] else 0
+        rows, started = waiting(db, sid), has_read(db, sid)
+    c, waited = cfg(s), _waited(s, now)
     if s["status"] == "open":
-        late = (now - datetime.fromisoformat(s["auto_start"] or s["created_at"])).total_seconds() / 60
-        if late > (CLOSE_LATE if s["auto_start"] else CLOSE_MANUAL):
-            if _close(sid, ""):
-                R.schedule_push(sid); R.request_refresh(ctx, sid)
-                await clear_ready(ctx, sid)
-        elif s["auto_start"]:
-            stage = ready_stage(s, now)
-            if stage > s["ready_stage"]:
-                await ready_message(ctx, sid, stage)
+        if s["auto_start"] and (now - datetime.fromisoformat(s["auto_start"])).total_seconds() / 60 > CLOSE_LATE:
+            await _close_quietly(ctx, sid)                # كان البوت متوقفًا طوال الحصة
+        elif is_due(s, now):
+            await offer_ready(ctx, sid)
     elif s["status"] == "paused":
         if waited >= c["pause"]:
             await finish(ctx, sid, "cut")
-    elif s["phase"] == "idle" and not cur:
-        if waited >= (c["close"] if any_entry else max(c["close"], EMPTY_CLOSE)):
+    elif not s["phase"]:
+        await call_current(ctx, sid)
+    elif s["phase"] == "wrap":
+        if waited >= c["close"]:
             await finish(ctx, sid)
-    elif not cur or s["called_entry"] != cur["id"]:
-        await call_current(ctx, sid)
-    elif s["phase"] == "calling" and waited >= c["present"]:
+    elif s["phase"] == "wait" and not started:
+        if waited >= (CLOSE_LATE if s["auto_start"] else CLOSE_MANUAL):
+            await _close_quietly(ctx, sid)
+    elif waited >= c["nudge"] + (c["close"] if rows else 0):
         with closing(R.db_connect()) as db:
             db.execute("BEGIN IMMEDIATE")
-            fresh, now_cur = _session(db, sid), R.current_entry(db, sid)
-            if fresh["status"] != "running" or fresh["phase"] != "calling" or not now_cur or now_cur["id"] != cur["id"]:
-                return                                   # أجابت أو تغيّر الدور في اللحظة نفسها
-            db.execute("UPDATE entries SET misses=misses+1 WHERE id=?", (cur["id"],))
-            R.apply_manager_action(db, fresh, "absent" if cur["misses"] else "defer")
-            db.execute("UPDATE sessions SET silent=silent+1 WHERE id=?", (sid,)); db.commit()
-            quiet = all_silent(db, sid, fresh["silent"] + 1)
-            if quiet:
-                R.apply_manager_action(db, _session(db, sid), "hold")
-        R.schedule_push(sid); R.request_refresh(ctx, sid)
-        if not quiet:
-            await call_current(ctx, sid)
-            return
+            n = db.execute("UPDATE sessions SET phase='wrap',phase_at=?,called_entry=NULL WHERE id=? AND status='running' AND phase=? AND phase_at=?",
+                           (now.isoformat(), sid, s["phase"], s["phase_at"])).rowcount
+            if not n:
+                return                                   # ضغطت طالبة في اللحظة نفسها
+            db.execute("UPDATE entries SET status='done' WHERE session_id=? AND status='current'", (sid,)); db.commit()
+        R.schedule_push(sid)
         try:
-            await silence_question(ctx, sid)
-        except Exception:                                # لم يصل السؤال: لا تبقى الحصة متوقفة دون علمهن
-            with closing(R.db_connect()) as db:
-                R.apply_manager_action(db, _session(db, sid), "resume")
+            await publish(ctx, sid)
+        except Exception:
+            with closing(R.db_connect()) as db:          # لم يصل السؤال: يُعاد، ولا يُنشر التقرير قبله
+                db.execute("UPDATE sessions SET phase=?,phase_at=? WHERE id=? AND phase='wrap'", (s["phase"], s["phase_at"], sid)); db.commit()
             raise
-    elif s["phase"] == "reading" and s["nudges"]:
-        if waited < ANSWER_WAIT:
-            return
-        with closing(R.db_connect()) as db:
-            db.execute("BEGIN IMMEDIATE")
-            fresh, now_cur = _session(db, sid), R.current_entry(db, sid)
-            if fresh["status"] != "running" or not fresh["nudges"] or not now_cur or now_cur["id"] != cur["id"]:
-                return                                   # وصل الجواب في اللحظة نفسها
-            R.apply_manager_action(db, fresh, "done")
+        R.request_refresh(ctx, sid)
+
+
+async def _close_quietly(ctx, sid):
+    """لم تقرأ أي طالبة: لا تقرير ولا غياب، فلعل الحصة لم تُعقد."""
+    with closing(R.db_connect()) as db:
+        s = _session(db, sid)
+    if _close(sid, ""):
         R.schedule_push(sid); R.request_refresh(ctx, sid)
-        await call_current(ctx, sid)
-    elif s["phase"] == "reading" and waited >= c["nudge"]:
-        with closing(R.db_connect()) as db:
-            db.execute("UPDATE sessions SET nudges=nudges+1,phase_at=? WHERE id=? AND phase='reading' AND called_entry=?", (R.now_iso(), sid, cur["id"]))
-            db.commit()
-        await _send(ctx, s, f"\u200f⏰ <b>هل انتهت قراءة {_who(cur)}؟</b>\n\n\u200f👇 يمكن لأي طالبة مسجّلة أن تجيب.\n"
-                    f"\u200fإن لم يصل جواب خلال {minutes_ar(ANSWER_WAIT)} ننادي التالية.",
-                    [[R.btn("✅ نعم، انتهت", f"roles:fin:{sid}:{cur['user_id']}", "success")],
-                     [R.btn("🎙️ لا، ما زالت تقرأ", f"roles:still:{sid}:{cur['user_id']}")], _gone_btn(sid)])
+        await clear_ready(ctx, sid)
+        await retire(ctx, s)
 
 
 async def tick(ctx, now=None):
@@ -644,7 +543,10 @@ async def tick(ctx, now=None):
 
 
 def rebase(db):
-    """بعد إعادة تشغيل البوت تبدأ المُهل من جديد، فلا تُحسب مدة التوقف على الطالبات."""
+    """بعد إعادة تشغيل البوت تبدأ المُهل من جديد. والجلسة الجارية من الإصدار السابق: من نوديت ولم تُجب تعود إلى اللائحة."""
+    db.execute("""UPDATE entries SET status='waiting' WHERE status='current' AND session_id IN
+                  (SELECT id FROM sessions WHERE auto=1 AND status='running' AND phase='calling')""")
+    db.execute("UPDATE sessions SET phase='',called_entry=NULL WHERE auto=1 AND status='running' AND phase IN ('calling','idle')")
     db.execute("UPDATE sessions SET phase_at=? WHERE auto=1 AND status IN ('running','paused')", (R.now_iso(),))
     db.commit()
 
