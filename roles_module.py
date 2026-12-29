@@ -1038,16 +1038,16 @@ async def open_command(update, context):
                        (student.message_id, manager.message_id if manager else None, sid)); db.commit()
         schedule_push(sid)
         await refresh(context, sid)
+        try:                                                   # قبل زر القراءة: إشعار التثبيت يظهر في المحادثة، والزر آخرها
+            await context.bot.pin_chat_message(chat_id, student.message_id, disable_notification=True)
+        except TelegramError:
+            log.warning("تعذر تثبيت رسالة الجلسة")
         await offer_start(context.bot, sid)
     except Exception:
         with closing(db_connect()) as db:                       # جلسة بلا رسائل تحجز الموضوع؛ تُنهى كي لا تمنع المحاولة التالية
             db.execute("UPDATE sessions SET status='finished',ended_at=? WHERE id=? AND message_id IS NULL",
                        (now_iso(), sid)); db.commit()
         raise
-    try:
-        await context.bot.pin_chat_message(chat_id, student.message_id, disable_notification=True)
-    except (BadRequest, Forbidden):
-        log.warning("تعذر تثبيت رسالة الجلسة")
 
 
 async def offer_start(bot, sid):
@@ -1687,16 +1687,16 @@ async def open_session(bot, course, teacher, chat_id, thread_id=0, start=None, t
                        (student.message_id, manager.message_id if manager else None, sid)); db.commit()
         schedule_push(sid)
         await refresh(ctx, sid)
+        try:                                                   # قبل زر القراءة: إشعار التثبيت يظهر في المحادثة، والزر آخرها
+            await bot.pin_chat_message(chat_id, student.message_id, disable_notification=True)
+        except TelegramError:
+            log.warning("تعذر تثبيت رسالة الجلسة")
         await offer_start(bot, sid)
     except Exception:
         with closing(db_connect()) as db:                       # جلسة بلا رسائل تحجز الوجهة؛ تُنهى كي لا تمنع غدًا
             db.execute("UPDATE sessions SET status='finished',ended_at=? WHERE id=? AND message_id IS NULL",
                        (now_iso(), sid)); db.commit()
         raise
-    try:
-        await bot.pin_chat_message(chat_id, student.message_id, disable_notification=True)
-    except (BadRequest, Forbidden):
-        log.warning("تعذر تثبيت رسالة الجلسة")
     return True, "opened"
 
 

@@ -346,8 +346,7 @@ def message_of(db, s, mention=True):
     if not cur:
         if has_read(db, s["id"]):
             return f"\u200f⏭ التالية: <b>{_who(rows[0], mention)}</b>", read + join + late
-        # السطر أسفل الزر زرٌّ بلا لون يؤدي الوظيفة نفسها: لا يسمح تيليغرام بنص تحت الأزرار
-        return "\u200fالمدرسة النافعية\n\n\u200f<b>قبل أن تبدئي القراءة</b>", [*read, [R.btn("ضغطة واحدة لتوثيق قراءتكِ", f"roles:read:{s['id']}")], *join]
+        return "\u200fالمدرسة النافعية\n\n\u200f<b>قبل أن تبدئي القراءة</b>\n\u200fضغطة واحدة لتوثيق قراءتكِ 👇", read + join
     return f"\u200f🎙️ تقرأ الآن: <b>{_who(cur, False)}</b>\n\n\u200f⏭ التالية: <b>{_who(rows[0], mention)}</b>", read + join + late
 
 
