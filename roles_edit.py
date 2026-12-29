@@ -25,8 +25,8 @@ def open_button(sid):
 
 def names_keyboard(db, sid):
     rows = db.execute("SELECT * FROM entries WHERE session_id=? ORDER BY registered_at,id LIMIT ?", (sid, MAX_NAMES)).fetchall()
-    return InlineKeyboardMarkup([*[[R.btn(f"{R._mark_kind(e)} {e['display_name'][:40]}", f"roles:edp:{sid}:{e['id']}")] for e in rows],
-                                 [R.btn("➕ إضافة طالبة قرأت", f"roles:eda:{sid}")], [R.btn("✔️ انتهيت من التعديل", f"roles:edx:{sid}", "success")]])
+    return InlineKeyboardMarkup([*[[R.btn(f"{R._mark_kind(e)} {R._hand(e)}{e['display_name'][:40]}", f"roles:edp:{sid}:{e['id']}")] for e in rows],
+                                 [R.btn("➕ إضافة طالبة", f"roles:eda:{sid}")], [R.btn("✔️ انتهيت من التعديل", f"roles:edx:{sid}", "success")]])
 
 
 def states_keyboard(sid, e):
@@ -131,12 +131,13 @@ async def on_reply(update, context):
         elif name in {" ".join(r["display_name"].split()) for r in db.execute("SELECT display_name FROM entries WHERE session_id=?", (s["id"],))}:
             note = f"«{html.escape(name)}» في التقرير، فعدّلي حالتها من الأسماء. ولإضافة غيرها:\n"
         else:
-            db.execute("""INSERT INTO entries(session_id,user_id,display_name,username,queue_type,position,status,registered_at)
+            new = db.execute("""INSERT INTO entries(session_id,user_id,display_name,username,queue_type,position,status,registered_at)
                           VALUES(?,(SELECT MIN(0,COALESCE(MIN(user_id),0))-1 FROM entries WHERE session_id=?),?,NULL,'main',
                                  (SELECT COALESCE(MAX(position),0)+1 FROM entries WHERE session_id=?),'done',?)""",
-                       (s["id"], s["id"], name, s["id"], R.now_iso()))
+                       (s["id"], s["id"], name, s["id"], R.now_iso())).lastrowid
             db.execute("UPDATE sessions SET add_ask_id=NULL WHERE id=?", (s["id"],))
-        keyboard = names_keyboard(db, s["id"])
+            # تُسأل عن حالتها فورًا: قد تكون قرأت أو اعتذرت أو لم تكمل. وإلى أن تختار تُعدّ ممن قرأن
+            keyboard = states_keyboard(s["id"], db.execute("SELECT * FROM entries WHERE id=?", (new,)).fetchone())
         db.commit()
     await R._auto()._delete(context, chat, m.message_id)
     if note:

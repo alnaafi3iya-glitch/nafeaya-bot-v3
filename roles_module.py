@@ -1489,8 +1489,6 @@ async def _callback_impl(update, context):
 
 def _mark_kind(r):
     """علامة الطالبة في تقرير حصة يديرها البوت."""
-    if int(r["user_id"]) < 0 and r["status"] in ("done", "waiting", "current"):
-        return "✍️"
     if r["status"] == "done":
         return "☑️" if r["late"] else "✅"
     if r["status"] in ("waiting", "current"):
@@ -1498,23 +1496,25 @@ def _mark_kind(r):
     return {"partial": "🔄", "absent": "❌", "excused": "♻️", "cancelled": "↩️"}[r["status"]]
 
 
+def _hand(r):
+    """اليد قبل اسم من أُضيفت بالاسم، وتبقى علامة حالتها بعده كغيرها."""
+    return "✍️ " if int(r["user_id"]) < 0 else ""
+
+
 def report_text(db, sid, preview=False):
     s = db.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
     rows = db.execute("SELECT * FROM entries WHERE session_id=? ORDER BY registered_at,id", (sid,)).fetchall()
     pending = "لم تُسجَّل قراءتها" if s["auto"] else "لم يُحسم دورها"
     marks = [({"done"}, "✅", "قرأت" if s["auto"] else "أتمّت دورها"), ({"done"}, "☑️", "سجّلت قراءتها قبل التقرير"), ({"partial"}, "🔄", "بدأت ولم تكمل"), ({"absent"}, "❌", "غائبة" if s["auto"] else "غائبة عند النداء"), ({"excused"}, "♻️", "معتذرة"),
-             ({"cancelled"}, "↩️", "ألغت دورها"), ({"done", "waiting", "current"}, "✍️", "أضافتها المعلمة بالاسم"), ({"waiting", "current"}, "⌛", pending)]
+             ({"cancelled"}, "↩️", "ألغت دورها"), ({"waiting", "current"}, "⌛", pending)]
     if not s["auto"]:
-        marks = [m for m in marks if m[1] not in ("☑️", "✍️")]
+        marks = [m for m in marks if m[1] != "☑️"]
     started = datetime.fromisoformat(s["created_at"]).astimezone(TZ)
     heading = "🔎 <b>معاينة تقرير الحصة</b>" if preview else "📋 <b>التقرير النهائي للحصة</b>"
     parts = [
-        BLANK_LINE,
-        *SCHOOL_HEADER,
-        heading,
-        FLORAL_DIVIDER,
-        "",
-        f"🎙️ الحصة: <b>{html.escape(s['course'])}</b>",
+        "\u200f✨﷽✨", "\u200f🏫 <b>المدرسة النافعية</b>", "",         # مظهر لائحة الأدوار نفسه (student_text)
+        f"<blockquote>\u200f🎙️ <b>أدوار {html.escape(s['course'])}</b></blockquote>", STAR_DIVIDER,
+        f"\u200f{heading}", STAR_DIVIDER, "",
         f"👑 المعلمة: <b>{html.escape('، '.join(p.strip() for p in (s['teacher'] or '—').split('👑')))}</b>",
         f"📅 التاريخ: <b>{started.strftime('%d/%m/%Y')}</b>",
         f"🕰 وقت الفتح: <b>{started.strftime('%H:%M')}</b>",
@@ -1524,11 +1524,13 @@ def report_text(db, sid, preview=False):
     names, key = [], []                     # لائحة واحدة أمام كل اسم علامته، ثم مفتاح لما ظهر فيها من العلامات فقط
     for statuses, mark, label in marks:
         chosen = [r for r in rows if r["status"] in statuses and (not s["auto"] or _mark_kind(r) == mark)]
-        names += [f"<b>{html.escape(r['display_name'])}</b> {mark}" for r in chosen]
+        names += [f"{_hand(r) if s['auto'] else ''}<b>{html.escape(r['display_name'])}</b> {mark}" for r in chosen]
         if chosen:
             key.append(f"\u200f{mark} {label}")
+    if s["auto"] and any(_hand(r) for r in rows):
+        key.append("\u200f✍️ أضافتها المعلمة بالاسم")
     if names:
-        parts += ["", f"👈 <b>لائحة الطالبات ({len(names)})</b>", *(f"\u200f{i}. {n}" for i, n in enumerate(names, 1)), "", STAR_DIVIDER, *key]
+        parts += ["", f"👈 <b>لائحة الطالبات ({len(names)})</b>", "", *(x for i, n in enumerate(names, 1) for x in (f"\u200f🌹 {i}. {n}", "")), STAR_DIVIDER, *key]
     else:
         parts += ["", "لم تسجّل أي طالبة في هذه الحصة."]
     if preview:
