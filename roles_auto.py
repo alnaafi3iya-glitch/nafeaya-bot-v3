@@ -660,7 +660,7 @@ async def tick(ctx, now=None):
     await R._names().sync(ctx)
     await R._edit().expire(ctx, now)
     with closing(R.db_connect()) as db:
-        ids = [r[0] for r in db.execute("SELECT id FROM sessions WHERE auto=1 AND status IN ('open','running','paused')")]
+        ids = [r[0] for r in db.execute("SELECT id FROM sessions WHERE auto=1 AND message_id IS NOT NULL AND status IN ('open','running','paused')")]   # ما لم تُنشر لائحته بعد لا يُنشر زر قراءته
     for sid in ids:
         try:
             await tick_session(ctx, sid, now)
@@ -675,6 +675,8 @@ def rebase(db):
                   (SELECT id FROM sessions WHERE auto=1 AND status='running' AND phase='calling')""")
     db.execute("UPDATE sessions SET phase='',called_entry=NULL WHERE auto=1 AND status='running' AND phase IN ('calling','idle')")
     db.execute("UPDATE sessions SET phase_at=? WHERE auto=1 AND status IN ('running','paused')", (R.now_iso(),))
+    # جلسة انقطع فتحها بإعادة التشغيل قبل نشر لائحتها: تُنهى كي لا تحجز المجموعة
+    db.execute("UPDATE sessions SET status='finished',ended_at=? WHERE auto=1 AND message_id IS NULL AND status IN ('open','running','paused')", (R.now_iso(),))
     db.commit()
 
 
