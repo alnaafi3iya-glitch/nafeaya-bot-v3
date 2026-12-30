@@ -268,12 +268,23 @@ def fmt_dest(dest: int) -> str:
     return f"{chat_id}#{thread_id}" if thread_id else str(chat_id)
 
 
+CONTENT_READ_TIMEOUT = 20      # ثوانٍ لانتظار ردّ تيليغرام على النص والصورة (الافتراضي في المكتبة 5 يُنتج «Timed out» كاذبًا)
+
+
+def surely_not_delivered(exc) -> bool:
+    """هل نجزم أن الرسالة لم تصل، فتجوز إعادتها دون تكرار؟ رفضُ تيليغرام وفشلُ الاتصال نفسه: نعم.
+    أما انقطاع الردّ بعد الإرسال فغير مؤكد، فلا يُعاد."""
+    if not isinstance(exc, NetworkError) or is_bad_media_error(exc):
+        return True
+    return exc.__cause__.__class__.__name__ in {"ConnectTimeout", "ConnectError", "PoolTimeout"}
+
+
 async def send_text(bot: Bot, chat_id: int, text: str, markup=None):
     if DRY_RUN:
         print(f"🧾 [DRY_RUN] نص → chat_id={fmt_dest(chat_id)} | {preview_text(text)}")
         return None
     return await telegram_retry(
-        lambda: bot.send_message(text=test_banner(text), **({"reply_markup": markup} if markup else {}), **dest_kwargs(chat_id)),
+        lambda: bot.send_message(text=test_banner(text), read_timeout=CONTENT_READ_TIMEOUT, **({"reply_markup": markup} if markup else {}), **dest_kwargs(chat_id)),
         "إرسال النص",
     )
 
@@ -298,7 +309,7 @@ async def send_photo(bot: Bot, chat_id: int, photo: str, caption=None, markup=No
         )
         return None
     return await telegram_retry(
-        lambda: bot.send_photo(photo=photo, caption=caption, **({"reply_markup": markup} if markup else {}), **dest_kwargs(chat_id)),
+        lambda: bot.send_photo(photo=photo, caption=caption, read_timeout=CONTENT_READ_TIMEOUT, **({"reply_markup": markup} if markup else {}), **dest_kwargs(chat_id)),
         "إرسال الصورة",
     )
 
@@ -336,13 +347,13 @@ async def send_photo_or_fallback(
         try:
             return await send_photo(bot, chat_id, photo, caption=caption, markup=markup)
         except Exception as exc:
-            if isinstance(exc, NetworkError) and not (SKIP_STICKER_ERRORS and is_bad_media_error(exc)):
+            if isinstance(exc, NetworkError) and not is_bad_media_error(exc):
                 raise  # Delivery is uncertain; a fallback would duplicate it.
             print(f"⚠️ تعذر إرسال الصورة؛ أُرسل البديل النصي: {exc}")
     return await send_text(bot, chat_id, fallback_text, markup=markup)
 
 
-async def report_failure(bot: Bot, message: str):
+async def report_failure(bot: Bot, message: str, title: str = "🚨 تعطل بوت التذكير"):
     """إبلاغ المراقبة دون إخفاء فشل التشغيل عن GitHub Actions."""
     if DRY_RUN:
         print(f"🧾 [DRY_RUN] تنبيه فشل إلى المراقبة | {preview_text(message)}")
@@ -350,10 +361,21 @@ async def report_failure(bot: Bot, message: str):
     try:
         await bot.send_message(
             chat_id=GROUPS["مراقبة"],
-            text=f"🚨 تعطل بوت التذكير\n\n{message[:3500]}",
+            text=f"{title}\n\n{message[:3500]}",
         )
     except Exception as notify_error:
         print(f"❌ تعذر إرسال تنبيه المراقبة: {notify_error}")
+
+
+async def report_undelivered(bot: Bot, problems: list[str]):
+    """رسالة واحدة إلى المراقبة بكل ما لم يصل في هذا التشغيل."""
+    if problems:
+        await report_failure(bot, "\n\n".join(problems), title="⚠️ تذكيرات لم تصل")
+
+
+def problem_line(kind: str, course: str, teacher: str, when: str, group: str, reason: object, note: str) -> str:
+    who = f" | {' و'.join(p.strip() for p in teacher.split('👑'))}" if teacher else ""
+    return f"{RLM}• {kind}: {course}{who}{' | ' + when + ' مكة' if when else ''}\n{RLM}المجموعة: {group}\n{RLM}السبب: {reason}\n{RLM}{note}"
 
 
 def course_selected(lesson: dict) -> bool:
@@ -939,35 +961,74 @@ def merge_same_day_reminder_rows(lessons: list[dict]) -> list[dict]:
         )
         grouped.setdefault(key, []).append(lesson)
 
-    merged: list[dict] = []
-    for rows in grouped.values():
-        if len(rows) == 1:
-            merged.append(rows[0])
+    return passthrough + [merge_rows(rows) for rows in grouped.values()]
+
+
+def merge_rows(rows: list[dict]) -> dict:
+    """صف واحد يجمع حصصًا متزامنة من الدورة نفسها: أسماء المعلمات كلها، ورابط كل واحدة إن اختلفت الروابط."""
+    if len(rows) == 1:
+        return rows[0]
+
+    base = dict(rows[0])
+    teacher_lines = []
+    for row in rows:
+        teacher = row.get("المعلمة", "").strip()
+        riwaya = row.get("الرواية", "").strip()
+        if not teacher and not riwaya:
             continue
+        teacher_lines.append(f"{teacher}{' — ' + riwaya if riwaya else ''}".strip())
+    if teacher_lines:
+        base["المعلمة"] = "\n👑 ".join(dict.fromkeys(teacher_lines))
+        base["الرواية"] = ""
 
-        base = dict(rows[0])
-        teacher_lines = []
-        for row in rows:
-            teacher = row.get("المعلمة", "").strip()
-            riwaya = row.get("الرواية", "").strip()
-            if not teacher and not riwaya:
-                continue
-            teacher_lines.append(f"{teacher}{' — ' + riwaya if riwaya else ''}".strip())
-        if teacher_lines:
-            base["المعلمة"] = "\n👑 ".join(dict.fromkeys(teacher_lines))
-            base["الرواية"] = ""
+    for field in ("رابط الغرفة", "صورة الدورة", "صورة_اليوم", "صورة_غد"):
+        base[field] = next((row.get(field, "").strip() for row in rows if row.get(field, "").strip()), base.get(field, ""))
+    links = {row.get("رابط الغرفة", "").strip() for row in rows} - {""}
+    if len(links) > 1:                     # غرف مختلفة: لا يُنسب رابط معلمة إلى زميلتها
+        base["رابط الغرفة"] = "\n\n".join(dict.fromkeys(
+            f"{RLM}👑 {row.get('المعلمة', '').strip()}:\n{row.get('رابط الغرفة', '').strip()}"
+            for row in rows if row.get("رابط الغرفة", "").strip()))
+    base["المجموعات"] = ",".join(dict.fromkeys(
+        name.strip() for row in rows for name in row.get("المجموعات", "").replace("،", ",").split(",") if name.strip()))
 
-        for field in ("رابط الغرفة", "صورة الدورة", "صورة_اليوم", "صورة_غد"):
-            base[field] = next((row.get(field, "").strip() for row in rows if row.get(field, "").strip()), base.get(field, ""))
+    try:
+        h, m = parse_lesson_time(base)
+        print(f"🔗 دمج تذكير اليوم | {base.get('الدورة', '').strip()} | {h}:{str(m).zfill(2)} | {len(rows)} صفوف")
+    except ValueError:
+        pass
+    return base
 
+
+def plan_day_reminders(rows: list[dict]) -> list[tuple[dict, list[tuple[str, int]]]]:
+    """(الحصة، وجهاتها) بعد دمج الحصص المتزامنة من الدورة نفسها داخل كل مجموعة على حدة.
+    فإن اشتركت حصتان في مجموعة واختلفت بقية مجموعاتهما ظهرت المعلمتان معًا في المشتركة، ولم تُحذف إحداهما."""
+    slots: dict[tuple, list[dict]] = {}
+    for row in rows:
         try:
-            h, m = parse_lesson_time(base)
-            print(f"🔗 دمج تذكير اليوم | {base.get('الدورة', '').strip()} | {h}:{str(m).zfill(2)} | {len(rows)} صفوف")
-        except ValueError:
-            pass
-        merged.append(base)
+            h, m = parse_lesson_time(row)
+        except ValueError as exc:
+            print(f"⚠️ صف متجاوز في {row.get('الدورة', '')}: {exc}")
+            continue
+        slots.setdefault((
+            day_number(row.get("اليوم", "")), h, m,
+            normalize_text(row.get("الدورة", "")), normalize_text(row.get("الحالة", "")),
+        ), []).append(row)
 
-    return passthrough + merged
+    plan = []
+    for same in slots.values():
+        members: dict[int, tuple[str, list[int]]] = {}
+        for i, row in enumerate(same):
+            chats = get_all_course_chat_ids(row)
+            if not chats:
+                plan.append((row, []))
+            for name, dest in chats:
+                members.setdefault(dest, (name, []))[1].append(i)
+        by_rows: dict[tuple, list[tuple[str, int]]] = {}
+        for dest, (name, idx) in members.items():
+            by_rows.setdefault(tuple(idx), []).append((name, dest))
+        for idx, chats in by_rows.items():
+            plan.append((merge_rows([same[i] for i in idx]), chats))
+    return plan
 
 
 def day_delivery_key(lesson: dict, chat_id: int, h: int, m: int) -> tuple:
@@ -1153,6 +1214,10 @@ def lesson_diff_minutes(h: int, m: int, now: datetime) -> float:
 #  GitHub Actions cron: 0 18 * * *
 # ══════════════════════════════════════════════
 
+NO_GROUP = "لا توجد مجموعة معتمدة بالاسم المكتوب في الحصة"
+NO_RETRY = "لن يُعاد إرساله تلقائيًا."
+
+
 async def send_evening_reminders():
     bot       = Bot(token=TOKEN)
     now       = datetime.now(TZ)
@@ -1168,6 +1233,7 @@ async def send_evening_reminders():
         return
     sent      = 0
     failures  = 0
+    problems: list[str] = []
     shared_stickers: set = set()
 
     # ── تجميع الدورات حسب نوع العرض ──────────────────────────────────
@@ -1179,46 +1245,46 @@ async def send_evening_reminders():
             continue
         if not reminder_enabled(lesson):
             continue
-        key = (
-            normalize_text(lesson.get("الدورة", "")),
-            tuple(sorted(cid for _, cid in get_all_course_chat_ids(lesson))),
-        )
         status = lesson.get("الحالة", "").strip()
-        if key not in courses:
-            courses[key] = {
-                "name":      lesson.get("الدورة", "").strip(),
-                "multi":     is_multi(lesson),
-                "img_tmrw":  "",
-                "img_course": "",
-                "sessions":  [],
-                "apologies": [],
-                "lesson":    lesson,
-            }
-        if lesson.get("صورة_غد", "").strip():
-            courses[key]["img_tmrw"]   = lesson.get("صورة_غد", "").strip()
-        if lesson.get("صورة الدورة", "").strip():
-            courses[key]["img_course"] = lesson.get("صورة الدورة", "").strip()
+        # التجميع لكل مجموعة على حدة: حصص الدورة المشتركة في مجموعة تظهر فيها كلها وإن اختلفت بقية مجموعاتها
+        for chat in get_all_course_chat_ids(lesson) or [None]:
+            key = (normalize_text(lesson.get("الدورة", "")), chat and chat[1])
+            if key not in courses:
+                courses[key] = {
+                    "name":      lesson.get("الدورة", "").strip(),
+                    "multi":     is_multi(lesson),
+                    "img_tmrw":  "",
+                    "img_course": "",
+                    "sessions":  [],
+                    "apologies": [],
+                    "chats":     [chat] if chat else [],
+                }
+            if lesson.get("صورة_غد", "").strip():
+                courses[key]["img_tmrw"]   = lesson.get("صورة_غد", "").strip()
+            if lesson.get("صورة الدورة", "").strip():
+                courses[key]["img_course"] = lesson.get("صورة الدورة", "").strip()
 
-        if status == "اعتذار":
-            courses[key]["apologies"].append(lesson)
-        elif status == "نشط":
-            courses[key]["sessions"].append(lesson)
+            if status == "اعتذار":
+                courses[key]["apologies"].append(lesson)
+            elif status == "نشط":
+                courses[key]["sessions"].append(lesson)
 
     course_items = list(courses.items())
     if TEST_MODE or DRY_RUN:
-        course_items = course_items[:TEST_LIMIT]
+        allowed = list(dict.fromkeys(key[0] for key in courses))[:TEST_LIMIT]
+        course_items = [item for item in course_items if item[0][0] in allowed]
     target_date = now + timedelta(days=1)
 
     for key, data in course_items:
-        lesson      = data["lesson"]
         course_name = data["name"]
 
         # الاعتذارات لا تُعلن مساءً: إعلانها واحد قبل الحصة بساعة (announce_excuses).
         if not data["sessions"]:
             continue
-        session_chats = get_session_chat_ids(data["sessions"])
+        session_chats = data["chats"]
         if not session_chats:
             print(f"⚠️ {course_name}: لا توجد مجموعة صالحة للإرسال")
+            problems.append(problem_line("المسائي", course_name, "", "", "—", NO_GROUP, "لم يُرسل."))
             continue
         session_chats = reminder_chats("evening", session_chats)
         if not session_chats:
@@ -1248,6 +1314,7 @@ async def send_evening_reminders():
                 except Exception as e:
                     failures += 1
                     print(f"❌ فشل → {group_name} | {course_name}: {e}")
+                    problems.append(problem_line("المسائي", course_name, "", "", group_name, e, NO_RETRY))
 
         # ════════════════════════════════════════════════════
         #  نوع العرض = فارغ → السلوك القديم (نص الأوقات)
@@ -1319,6 +1386,7 @@ async def send_evening_reminders():
                     except Exception as e:
                         failures += 1
                         print(f"❌ فشل → {group_name} | {course_name}: {e}")
+                        problems.append(problem_line("المسائي", course_name, "", "", group_name, e, NO_RETRY))
 
             # حصة واحدة → صورة الدورة + نص
             else:
@@ -1354,7 +1422,9 @@ async def send_evening_reminders():
                     except Exception as e:
                         failures += 1
                         print(f"❌ فشل → {group_name} | {course_name}: {e}")
+                        problems.append(problem_line("المسائي", course_name, "", "", group_name, e, NO_RETRY))
 
+    await report_undelivered(bot, problems)
     if failures and not sent:
         raise RuntimeError(f"فشلت جميع محاولات الإرسال المسائية ({failures})")
     print(f"{'✅ أُرسل ' + str(sent) + ' تذكير ليلي' if sent else 'ℹ️ لا توجد دورات غداً'}")
@@ -1363,7 +1433,7 @@ async def send_evening_reminders():
 #  تذكير اليوم
 #  متعدد  → 30 دقيقة قبل الحصة + صورة_اليوم + رابط
 #  قديم   → 30 دقيقة قبل الحصة + صورة الدورة + رابط
-#  ملاحظة: نافذة الإرسال (27-32 دقيقة) أعرض من الفاصل الزمني بين
+#  ملاحظة: نافذة الإرسال (حتى 5 دقائق قبل الحصة) أعرض من الفاصل الزمني بين
 #  تشغيلات الجدولة الداخلية على Railway (كل 5 دقائق)، فبدون تتبع
 #  دائم عبر التشغيلات المتتالية كانت نفس الحصة تُرسَل مرتين. تحفظ
 #  مفاتيح التسليم لكل مجموعة في SQLite؛ لدوامها عبر نشر جديد، يجب
@@ -1372,6 +1442,23 @@ async def send_evening_reminders():
 
 _DAY_SENT_KEYS_BY_DATE: dict[str, set] = {}
 STATE_DB = os.getenv("REMINDER_STATE_DB", os.path.join(os.getcwd(), "reminder_state.sqlite3"))
+STATE_SURVIVED = os.path.exists(STATE_DB)      # بقي السجل من تشغيل سابق، فنعرف ما أُرسل قبل إعادة التشغيل
+PROCESS_START  = datetime.now(TZ)
+
+# تذكير نصف الساعة: يُرسل عند (27، 32] دقيقة قبل الحصة، وما تعذّر أو فات يُعاد كل 5 دقائق حتى 5 دقائق قبلها.
+DAY_FIRST_MIN = 32
+DAY_LATE_MIN  = 27
+DAY_UNTIL_MIN = 5
+
+
+def late_reminder_is_safe(start: datetime) -> bool:
+    """التذكير المتأخر مأمون من التكرار إن بقي سجل الإرسال، أو كان البوت نفسه يعمل منذ الموعد الأصلي.
+    أما إن أُعيد نشره دون قرص دائم فلا نعلم هل أُرسل من قبل، فلا نرسل."""
+    return STATE_SURVIVED or start - timedelta(minutes=DAY_LATE_MIN) >= PROCESS_START
+
+
+def minutes_phrase(n: int) -> str:
+    return f"{n} {'دقائق' if 3 <= n <= 10 else 'دقيقة'}"
 
 
 def _state_insert_once(table: str, key: str) -> bool:
@@ -1439,13 +1526,8 @@ async def send_shared_stickers(bot, chat_id, stickers, marker, sent_stickers):
         try:
             await send_sticker(bot, chat_id, sticker)
         except Exception as exc:
-            if SKIP_STICKER_ERRORS and is_bad_media_error(exc):
-                print(f"⚠️ تخطّي ملصق تعذّر إرساله (SKIP_STICKER_ERRORS): {exc}")
-                continue
-            if not isinstance(exc, NetworkError):
-                release_delivery(*durable_key)
-                sent_stickers.discard(key)
-            raise
+            print(f"⚠️ تخطّي ملصق تعذّر إرساله → {fmt_dest(chat_id)} | {sticker_label(sticker)}: {exc}")
+            continue                       # الملصق مقدّمة؛ تعذّره لا يمنع التذكير نفسه
         await asyncio.sleep(0.5)
 
 
@@ -1553,19 +1635,39 @@ async def announce_excuses(bot: Bot, rows: list[dict], now: datetime) -> tuple[i
             for lesson in merge_same_day_reminder_rows(fresh):
                 teacher     = lesson.get("المعلمة", "").strip()
                 course_name = lesson.get("الدورة", "").strip()
-                await send_sticker(bot, chat_id, excuse_sticker(teacher, course_name))
-                await asyncio.sleep(0.5)
+                try:
+                    await send_sticker(bot, chat_id, excuse_sticker(teacher, course_name))
+                    await asyncio.sleep(0.5)
+                except Exception as se:          # تعذّر الملصق لا يمنع إعلان الاعتذار
+                    print(f"⚠️ تعذّر ملصق الاعتذار → {group_name}: {se}")
                 await send_text(bot, chat_id, build_excuse(teacher, course_name, "اليوم", lesson))
                 content_sent = True
                 print(f"✅ اعتذار → {group_name} | {course_name} | {teacher}")
                 sent += 1
         except Exception as e:
-            if not content_sent and not isinstance(e, NetworkError):
+            if not content_sent and surely_not_delivered(e):
                 for key in claimed:
                     release_delivery(*key)
             failures += 1
             print(f"❌ فشل اعتذار → {group_name}: {e}")
     return sent, failures
+
+
+def day_problem(lesson, group_name, delivery_key, lesson_date, exc, retry, late, diff) -> list[str]:
+    """سطر التنبيه عن تذكير لم يصل، مرة واحدة لكل حصة ومجموعة. أول تعثّر يُعاد بعد 5 دقائق فلا ينبَّه إليه."""
+    if retry and not late:
+        return []
+    if not claim_delivery(lesson_date, "alert", *delivery_key):
+        return []
+    h, m = parse_lesson_time(lesson)
+    if not retry:
+        note = "انقطع الاتصال أثناء الإرسال، فقد يكون وصل: تحققي من المجموعة. لن يُعاد إرساله حتى لا يتكرر."
+    elif diff - 5 > DAY_UNTIL_MIN:
+        note = "سيعيد البوت المحاولة كل 5 دقائق حتى قبيل الحصة."
+    else:
+        note = "انتهت المحاولات قبل الحصة."
+    return [problem_line("نصف الساعة", lesson.get("الدورة", "").strip(), lesson.get("المعلمة", "").strip(),
+                         f"{h}:{m:02d}", group_name, exc, note)]
 
 
 async def send_day_reminders():
@@ -1574,7 +1676,7 @@ async def send_day_reminders():
 
     try:
         rows = [row for row in get_lessons() if reminder_enabled(row)]
-        lessons = merge_same_day_reminder_rows(rows)
+        plan = plan_day_reminders(rows)
     except Exception as e:
         await report_failure(bot, str(e))
         raise
@@ -1582,9 +1684,10 @@ async def send_day_reminders():
     if not FORCE_SEND and not claim_job_window("day", day_slot.strftime("%Y-%m-%d %H:%M")):
         return
     sent, failures = await announce_excuses(bot, rows, now)
+    problems: list[str] = []
     shared_stickers: set = _get_day_sent_keys(now.strftime("%Y-%m-%d") + ":stickers")
 
-    for lesson in lessons:
+    for lesson, lesson_chats in plan:
         if (TEST_MODE or DRY_RUN) and sent >= TEST_LIMIT:
             break
         if not course_selected(lesson):
@@ -1598,17 +1701,15 @@ async def send_day_reminders():
         multi = is_multi(lesson)
 
         # جميع أنواع العرض: التذكير قبل 30 دقيقة
-        # Half-open five-minute window matches the five-minute scheduler interval.
-        if not FORCE_SEND and not (27 < diff <= 32):
+        # وما لم يصل فيها يُعاد في الفحوص التالية؛ claim_delivery يمنع تكرار ما وصل.
+        if not FORCE_SEND and not (DAY_UNTIL_MIN < diff <= DAY_FIRST_MIN):
             continue
-
-        course_key = (
-            normalize_text(lesson.get("الدورة", "")), h, m,
-            normalize_text(lesson.get("المعلمة", "")),
-            normalize_text(lesson.get("الرواية", "")),
-            tuple(sorted(cid for _, cid in get_all_course_chat_ids(lesson))),
-            normalize_text(lesson.get("الحالة", "")),
-        )
+        late = not FORCE_SEND and diff <= DAY_LATE_MIN
+        lesson_start = now + timedelta(minutes=diff)
+        if late and not late_reminder_is_safe(lesson_start):
+            continue
+        lesson_date = (lesson_start + timedelta(seconds=30)).strftime("%Y-%m-%d")   # تاريخ الحصة لا تاريخ الفحص: حصص ما بعد منتصف الليل
+        when = minutes_phrase(round(diff)) if late else "30 دقيقة"
 
         course_name  = lesson.get("الدورة",     "").strip()
         teacher      = lesson.get("المعلمة",    "").strip()
@@ -1632,24 +1733,32 @@ async def send_day_reminders():
         if status == "اعتذار":
             continue                       # تُعلنه announce_excuses قبل الحصة بساعة
 
+        half_stickers = (S_NAFEAYA, sticker_for("SALAM", course_name))
+        if not late:                       # ملصق «بعد نصف ساعة» لا يصدق على التذكير المتأخر
+            half_stickers += (sticker_for("HALF_HR", course_name),)
+        day_chats = reminder_chats("half", lesson_chats)
+        if not lesson_chats and late and claim_delivery(lesson_date, "alert", "no-group", h, m, course_name, teacher):
+            problems.append(problem_line("نصف الساعة", course_name, teacher, f"{h}:{m:02d}",
+                                         lesson.get("المجموعات", "").strip() or "—", NO_GROUP, "اعتمدي المجموعة من اللوحة أو صحّحي اسمها."))
+
         # ════════════════════════════════════════════════════
         #  متعدد → صورة_اليوم + رابط (30 دقيقة)
         # ════════════════════════════════════════════════════
         if multi:
             fallback_text = (
-                f"{BISMILLAH}\n\n{RLM}⏰ الحصة بعد 30 دقيقة\n"
+                f"{BISMILLAH}\n\n{RLM}⏰ الحصة بعد {when}\n"
                 f"🌿 {display_course_label(course_name)}\n{SEP}\n👑 {teacher}\n"
                 + (f"{RLM}📌 رابط الغرفة:\n{link}\n" if link else "")
             )
-            for group_name, chat_id in reminder_chats("half", get_all_course_chat_ids(lesson)):
+            for group_name, chat_id in day_chats:
                 delivery_key = day_delivery_key(lesson, chat_id, h, m)
                 claimed = False
                 content_sent = False
                 try:
-                    claimed = claim_delivery(now.strftime("%Y-%m-%d"), *delivery_key)
+                    claimed = claim_delivery(lesson_date, *delivery_key)
                     if not claimed:
                         continue
-                    await send_shared_stickers(bot, chat_id, (S_NAFEAYA, sticker_for("SALAM", course_name), sticker_for("HALF_HR", course_name)), (h, m), shared_stickers)
+                    await send_shared_stickers(bot, chat_id, half_stickers, (h, m), shared_stickers)
                     await send_photo_or_fallback(
                         bot, chat_id, img_today, caption=room_text,
                         fallback_text=fallback_text, markup=class_join_markup(lesson),
@@ -1662,10 +1771,13 @@ async def send_day_reminders():
                     print(f"✅ اليوم (متعدد/تصميم) → {group_name} | {course_name} | {teacher}")
                     sent += 1
                 except Exception as e:
-                    if claimed and not content_sent and not isinstance(e, NetworkError):
-                        release_delivery(now.strftime("%Y-%m-%d"), *delivery_key)
+                    retry = claimed and not content_sent and surely_not_delivered(e)
+                    if retry:
+                        release_delivery(lesson_date, *delivery_key)
                     failures += 1
-                    print(f"❌ فشل → {group_name}: {e}")
+                    print(f"❌ فشل → {group_name} | {course_name} | {teacher}: {e}")
+                    if not content_sent:
+                        problems += day_problem(lesson, group_name, delivery_key, lesson_date, e, retry, late, diff)
 
         # ════════════════════════════════════════════════════
         #  قديم → صورة الدورة + نص (30 دقيقة)
@@ -1678,7 +1790,7 @@ async def send_day_reminders():
             if not img_course:
                 text = (
                     f"{BISMILLAH}\n\n"
-                    f"{RLM}⏰ الحصة بعد 30 دقيقة\n"
+                    f"{RLM}⏰ الحصة بعد {when}\n"
                     f"🌿 {display_course_label(course_name)}\n"
                     f"{SEP}\n"
                     f"👑 {teacher}\n"
@@ -1689,15 +1801,15 @@ async def send_day_reminders():
                     + (f"{RLM}📌 رابط الغرفة:\n{link}\n{SEP}\n" if link else "")
                     + "المدرسة النافعية لتحفيظ القرآن الكريم"
                 )
-                for group_name, chat_id in reminder_chats("half", get_all_course_chat_ids(lesson)):
+                for group_name, chat_id in day_chats:
                     delivery_key = day_delivery_key(lesson, chat_id, h, m)
                     claimed = False
                     content_sent = False
                     try:
-                        claimed = claim_delivery(now.strftime("%Y-%m-%d"), *delivery_key)
+                        claimed = claim_delivery(lesson_date, *delivery_key)
                         if not claimed:
                             continue
-                        await send_shared_stickers(bot, chat_id, (S_NAFEAYA, sticker_for("SALAM", course_name), sticker_for("HALF_HR", course_name)), (h, m), shared_stickers)
+                        await send_shared_stickers(bot, chat_id, half_stickers, (h, m), shared_stickers)
                         await send_text(bot, chat_id, text, markup=class_join_markup(lesson))
                         content_sent = True
                         if link:
@@ -1707,25 +1819,28 @@ async def send_day_reminders():
                         print(f"✅ اليوم (قديم/نص) → {group_name} | {course_name}")
                         sent += 1
                     except Exception as e:
-                        if claimed and not content_sent and not isinstance(e, NetworkError):
-                            release_delivery(now.strftime("%Y-%m-%d"), *delivery_key)
+                        retry = claimed and not content_sent and surely_not_delivered(e)
+                        if retry:
+                            release_delivery(lesson_date, *delivery_key)
                         failures += 1
-                        print(f"❌ فشل → {group_name}: {e}")
+                        print(f"❌ فشل → {group_name} | {course_name} | {teacher}: {e}")
+                        if not content_sent:
+                            problems += day_problem(lesson, group_name, delivery_key, lesson_date, e, retry, late, diff)
 
             # صورة الدورة + رابط الغرفة
             else:
                 caption = room_text
-                for group_name, chat_id in reminder_chats("half", get_all_course_chat_ids(lesson)):
+                for group_name, chat_id in day_chats:
                     delivery_key = day_delivery_key(lesson, chat_id, h, m)
                     claimed = False
                     content_sent = False
                     try:
-                        claimed = claim_delivery(now.strftime("%Y-%m-%d"), *delivery_key)
+                        claimed = claim_delivery(lesson_date, *delivery_key)
                         if not claimed:
                             continue
-                        await send_shared_stickers(bot, chat_id, (S_NAFEAYA, sticker_for("SALAM", course_name), sticker_for("HALF_HR", course_name)), (h, m), shared_stickers)
+                        await send_shared_stickers(bot, chat_id, half_stickers, (h, m), shared_stickers)
                         fallback_text = (
-                            f"{BISMILLAH}\n\n{RLM}⏰ الحصة بعد 30 دقيقة\n"
+                            f"{BISMILLAH}\n\n{RLM}⏰ الحصة بعد {when}\n"
                             f"🌿 {display_course_label(course_name)}\n{SEP}\n👑 {teacher}\n"
                             + (f"{RLM}📌 رابط الغرفة:\n{link}\n" if link else "")
                         )
@@ -1746,11 +1861,15 @@ async def send_day_reminders():
                         print(f"✅ اليوم (قديم/صورة) → {group_name} | {course_name}")
                         sent += 1
                     except Exception as e:
-                        if claimed and not content_sent and not isinstance(e, NetworkError):
-                            release_delivery(now.strftime("%Y-%m-%d"), *delivery_key)
+                        retry = claimed and not content_sent and surely_not_delivered(e)
+                        if retry:
+                            release_delivery(lesson_date, *delivery_key)
                         failures += 1
-                        print(f"❌ فشل → {group_name}: {e}")
+                        print(f"❌ فشل → {group_name} | {course_name} | {teacher}: {e}")
+                        if not content_sent:
+                            problems += day_problem(lesson, group_name, delivery_key, lesson_date, e, retry, late, diff)
 
+    await report_undelivered(bot, problems)
     if failures and not sent:
         raise RuntimeError(f"فشلت جميع محاولات إرسال تذكير اليوم ({failures})")
     print(f"{'✅ أُرسل ' + str(sent) + ' تذكير' if sent else 'ℹ️ لا توجد حصص في النافذة الحالية'}")
@@ -2021,6 +2140,7 @@ async def send_morning_reminders():
 
     sent      = 0
     failures  = 0
+    problems: list[str] = []
     sent_keys: set = set()
     shared_stickers: set = set()
     weekly_sessions_by_course: dict[tuple, set] = {}
@@ -2099,7 +2219,10 @@ async def send_morning_reminders():
                     release_delivery(now.strftime("%Y-%m-%d"), "morning", chat_id, course_key)
                 failures += 1
                 print(f"❌ فشل (صباحي) → {group_name}: {e}")
+                if not content_sent:
+                    problems.append(problem_line("الصباحي", course_name, "", "", group_name, e, NO_RETRY))
 
+    await report_undelivered(bot, problems)
     if failures and not sent:
         raise RuntimeError(f"فشلت جميع محاولات الإرسال الصباحية ({failures})")
     print(f"{'✅ أُرسل ' + str(sent) + ' تذكير صباحي' if sent else 'ℹ️ لا توجد دورات للتذكير الصباحي اليوم'}")
